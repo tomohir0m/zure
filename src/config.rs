@@ -84,6 +84,9 @@ pub struct OutSpec {
     /// f64 (default) | f32 | i32 | i64, for raw / unformatted
     #[serde(default)]
     pub dtype: Option<String>,
+    /// little | big (default: native; unformatted also auto-detects)
+    #[serde(default)]
+    pub endian: Option<String>,
     /// Command converting the file to text; `{file}` is substituted.
     #[serde(default)]
     pub filter: Option<String>,
@@ -92,7 +95,7 @@ pub struct OutSpec {
 impl OutputSpec {
     pub fn spec(&self) -> OutSpec {
         match self {
-            OutputSpec::Name(n) => OutSpec { path: n.clone(), format: None, dtype: None, filter: None },
+            OutputSpec::Name(n) => OutSpec { path: n.clone(), format: None, dtype: None, endian: None, filter: None },
             OutputSpec::Spec(s) => s.clone(),
         }
     }

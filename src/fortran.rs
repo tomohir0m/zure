@@ -4,6 +4,98 @@
 use anyhow::Result;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Fixed-form statement width (72, or wider with -ffixed-line-length-N / -132 / -extend-source).
+static FIXED_LEN: AtomicUsize = AtomicUsize::new(72);
+
+fn fixed_len() -> usize {
+    FIXED_LEN.load(Ordering::Relaxed)
+}
+
+/// Set the fixed-form width from compiler flags (widest wins).
+pub fn set_fixed_len(flags: &[String]) {
+    let mut w = 72usize;
+    for f in flags {
+        let v = if let Some(n) = f.strip_prefix("-ffixed-line-length-") {
+            match n {
+                "none" | "0" => usize::MAX,
+                _ => n.parse().unwrap_or(72),
+            }
+        } else if matches!(f.as_str(), "-132" | "-extend-source" | "-Mextend") {
+            132
+        } else {
+            72
+        };
+        w = w.max(v);
+    }
+    FIXED_LEN.store(w, Ordering::Relaxed);
+}
+
+/// Source lines with `;`-separated statements split onto their own lines.
+pub fn src_lines(text: &str, form: Form) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in text.lines() {
+        split_semis(raw, form, &mut out);
+    }
+    out
+}
+
+fn split_semis(raw: &str, form: Form, out: &mut Vec<String>) {
+    let chars: Vec<char> = raw.chars().collect();
+    let (prefix, body, indent): (String, String, String) = match form {
+        Form::Fixed => {
+            let c0 = chars.first().copied().unwrap_or(' ');
+            if matches!(c0, 'C' | 'c' | '*' | '!' | 'D' | 'd' | '#') || chars.iter().take(6).any(|&c| c == '\t') || chars.len() <= 6 {
+                out.push(raw.to_string());
+                return;
+            }
+            let end = chars.len().min(fixed_len());
+            (chars[..6].iter().collect(), chars[6..end].iter().collect(), "      ".into())
+        }
+        Form::Free => {
+            let t = raw.trim_start();
+            if t.starts_with('#') || t.starts_with('!') {
+                out.push(raw.to_string());
+                return;
+            }
+            let ind = &raw[..raw.len() - t.len()];
+            (String::new(), raw.to_string(), ind.to_string())
+        }
+    };
+    let code_end = comment_pos(&body, None);
+    let mut cuts = Vec::new();
+    let mut q: Option<char> = None;
+    for (i, c) in body[..code_end].char_indices() {
+        match q {
+            Some(qq) if c == qq => q = None,
+            Some(_) => {}
+            None if c == '\'' || c == '"' => q = Some(c),
+            None if c == ';' => cuts.push(i),
+            None => {}
+        }
+    }
+    if cuts.is_empty() {
+        out.push(raw.to_string());
+        return;
+    }
+    let mut segs = Vec::new();
+    let mut st = 0;
+    for &c in &cuts {
+        segs.push(&body[st..c]);
+        st = c + 1;
+    }
+    let last = &body[st..];
+    let mut first = true;
+    for seg in segs.into_iter().chain(std::iter::once(last)) {
+        if first {
+            out.push(format!("{prefix}{}", seg.trim_end()));
+            first = false;
+        } else if !seg.trim().is_empty() {
+            out.push(format!("{indent}{}", seg.trim()));
+        }
+    }
+}
 
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -112,7 +204,7 @@ pub fn statements(lines: &[String], form: Form) -> Vec<Stmt> {
                             (label, false, rest.iter().collect())
                         }
                     } else {
-                        let line: Vec<char> = chars.into_iter().take(72).collect();
+                        let line: Vec<char> = chars.into_iter().take(fixed_len()).collect();
                         let label: String = line.iter().take(5).collect();
                         let c6 = line.get(5).copied().unwrap_or(' ');
                         let body: String = line.iter().skip(6).collect();
@@ -919,13 +1011,13 @@ fn apply_spec(u: &mut Unit, ns: &str, ctx: &Ctx) -> bool {
         for p in cands {
             if let Ok(text) = std::fs::read(&p) {
                 let text = String::from_utf8_lossy(&text);
-                let lines: Vec<String> = text.lines().map(str::to_string).collect();
                 let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
                 let form = match ext.as_str() {
                     "f" | "for" | "f77" | "ftn" => Form::Fixed,
                     "f90" | "f95" | "f03" | "f08" => Form::Free,
                     _ => ctx.form,
                 };
+                let lines = src_lines(&text, form);
                 let sub = Ctx {
                     dir: p.parent().map(Path::to_path_buf).unwrap_or_default(),
                     incdirs: ctx.incdirs,
@@ -1127,7 +1219,7 @@ pub struct Globals {
 
 fn read_lines(p: &Path) -> Vec<String> {
     let raw = std::fs::read(p).unwrap_or_default();
-    String::from_utf8_lossy(&raw).lines().map(str::to_string).collect()
+    src_lines(&String::from_utf8_lossy(&raw), form_of(p))
 }
 
 pub fn scan_globals(files: &[PathBuf], incdirs: &[PathBuf]) -> Globals {
@@ -1468,15 +1560,7 @@ fn trace_block(form: Form, unit: &str, tag: char, vars: &[TVar]) -> Vec<String> 
         v.extend(emit(form, None, "IF(ZZRTON.EQ.2)THEN"));
         v.extend(emit(form, None, &format!("WRITE(ZZRTLU){e}")));
         v.extend(emit(form, None, "ELSE"));
-        // array constructor: contiguous copy (TRANSFER on strided sections is unreliable)
-        let de = if t.array { format!("(/{e}/)") } else { e.clone() };
-        // real/complex: 4-byte words; integer/logical: bytes (no padding)
-        let h = if matches!(t.code, 1 | 3) {
-            format!("CALL ZZRTD(TRANSFER({de},ZZRTW),INT({n}*(STORAGE_SIZE({e})/32),ZZRTK))")
-        } else {
-            format!("CALL ZZRTC(TRANSFER({de},ZZRTY),INT({n}*(STORAGE_SIZE({e})/8),ZZRTK))")
-        };
-        v.extend(emit(form, None, &h));
+        v.extend(digest(form, t));
         v.extend(emit(form, None, "ENDIF"));
         for _ in &t.guards {
             v.extend(emit(form, None, "ENDIF"));
@@ -1486,13 +1570,48 @@ fn trace_block(form: Form, unit: &str, tag: char, vars: &[TVar]) -> Vec<String> 
     v
 }
 
+/// Digest call(s). Real/complex hash 4-byte words (K words per component, -0.0 folded to +0.0),
+/// integer/logical hash bytes. Large named arrays are hashed slab by slab to bound the copy.
+fn digest(form: Form, t: &TVar) -> Vec<String> {
+    let e = &t.expr;
+    let real = matches!(t.code, 1 | 3);
+    let (rt, mold, unit) = if real { ("ZZRTD", "ZZRTW", 32) } else { ("ZZRTC", "ZZRTY", 8) };
+    let k = match t.code {
+        1 => format!(",INT(MAX(STORAGE_SIZE({e})/32,1),ZZRTK)"),
+        3 => format!(",INT(MAX(STORAGE_SIZE({e})/64,1),ZZRTK)"),
+        _ => String::new(),
+    };
+    let call = |src: &str, cnt: &str, mode: u8| {
+        format!("CALL {rt}(TRANSFER({src},{mold}),INT({cnt}*(STORAGE_SIZE({e})/{unit}),ZZRTK){k},{mode}_ZZRTK)")
+    };
+    let rank = t.dims.as_deref().map(|d| split_top(d, b',').len()).unwrap_or(0);
+    let named = t.array && rank > 0 && e.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_');
+    if !named {
+        // array constructor: contiguous copy (TRANSFER on strided sections is unreliable)
+        let (src, n) = if t.array { (format!("(/{e}/)"), format!("SIZE({e})")) } else { (e.clone(), "1".into()) };
+        return emit(form, None, &call(&src, &n, 3));
+    }
+    let (lo, hi) = (format!("LBOUND({e},{rank})"), format!("UBOUND({e},{rank})"));
+    let (head, sec) = if rank == 1 {
+        (format!("DO ZZRTI={lo},{hi},65536"), format!("{e}(ZZRTI:MIN(ZZRTI+65535,{hi}))"))
+    } else {
+        (format!("DO ZZRTI={lo},{hi}"), format!("{e}({}ZZRTI)", ":,".repeat(rank - 1)))
+    };
+    let mut v = emit(form, None, &format!("CALL {rt}({mold},0_ZZRTK{},1_ZZRTK)", if real { ",1_ZZRTK" } else { "" }));
+    v.extend(emit(form, None, &head));
+    v.extend(emit(form, None, &call(&sec, &format!("SIZE({sec})"), 0)));
+    v.extend(emit(form, None, "ENDDO"));
+    v.extend(emit(form, None, &format!("CALL {rt}({mold},0_ZZRTK{},2_ZZRTK)", if real { ",1_ZZRTK" } else { "" })));
+    v
+}
+
 fn rt_decls(form: Form, entries: bool) -> Vec<String> {
     let mut v = emit(form, None, "INTEGER*4 ZZRTON,ZZRTLU,ZZRTW(1)");
     v.extend(emit(form, None, "INTEGER*1 ZZRTY(1)"));
     v.extend(emit(form, None, "COMMON /ZZRT/ ZZRTON,ZZRTLU,ZZRTW,ZZRTY"));
     v.push("!$OMP THREADPRIVATE(/ZZRT/)".into());
     v.extend(emit(form, None, "EXTERNAL ZZRTB,ZZRTV,ZZRTD,ZZRTC"));
-    v.extend(emit(form, None, "INTEGER ZZRTK"));
+    v.extend(emit(form, None, "INTEGER ZZRTK,ZZRTI"));
     v.extend(emit(form, None, "PARAMETER (ZZRTK=KIND(ZZRTON))"));
     if entries {
         v.extend(emit(form, None, "INTEGER ZZRTEN"));
@@ -1567,7 +1686,7 @@ pub fn instrument(
     filter: &dyn Fn(&str) -> bool,
     opts: &Opts,
 ) -> Result<Instrumented> {
-    let lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let lines = src_lines(text, form);
     let ctx = Ctx { dir: dir.to_path_buf(), incdirs, form, depth: 0 };
     let a = analyze(&lines, form, &ctx);
     let stmts = &a.stmts;
@@ -1802,48 +1921,71 @@ pub const RUNTIME: &str = "\
       WRITE (ZZRTLU) L4, LABEL, CODE, N, ESZ
       END
 
-      SUBROUTINE ZZRTD(W, N)
+      SUBROUTINE ZZRTD(W, N, K, M)
+!     M: 1 reset, 2 write, 3 both
       IMPLICIT NONE
-      INTEGER*4 N
-      INTEGER I
+      INTEGER*4 N, K, M
       INTEGER*4 W(*)
       INTEGER*4 ZZRTON, ZZRTLU, ZZRTW(1)
       INTEGER*1 ZZRTY(1)
       COMMON /ZZRT/ ZZRTON, ZZRTLU, ZZRTW, ZZRTY
 !$OMP THREADPRIVATE(/ZZRT/)
       INTEGER*8 H1, H2, X
-      H1 = 1
-      H2 = 1
-      DO 10 I = 1, N
-         X = W(I)
-         X = X + 2147483647 + 1
-         H1 = MOD(H1 * 1000003 + X, 2147483647)
-         H2 = MOD(H2 * 999983 + X, 2147483629)
-   10 CONTINUE
-      H1 = H1 * 65536 * 65536 + H2
-      WRITE (ZZRTLU) H1
+      INTEGER*4 MN
+      INTEGER I, J, Z, KK
+      SAVE H1, H2
+      IF (M .EQ. 1 .OR. M .EQ. 3) THEN
+         H1 = 1
+         H2 = 1
+      ENDIF
+      MN = -2147483647 - 1
+      KK = MAX(K, 1)
+      DO 20 I = 1, N - KK + 1, KK
+         Z = 0
+         DO 10 J = I, I + KK - 1
+            IF (W(J) .NE. 0) Z = Z + 1
+   10    CONTINUE
+!        -0.0: only the sign word set
+         IF (Z .EQ. 1 .AND. (W(I) .EQ. MN .OR. W(I+KK-1) .EQ. MN)) Z = 0
+         DO 15 J = I, I + KK - 1
+            X = W(J)
+            IF (Z .EQ. 0) X = 0
+            X = X + 2147483647 + 1
+            H1 = MOD(H1 * 1000003 + X, 2147483647)
+            H2 = MOD(H2 * 999983 + X, 2147483629)
+   15    CONTINUE
+   20 CONTINUE
+      IF (M .GE. 2) THEN
+         X = H1 * 65536 * 65536 + H2
+         WRITE (ZZRTLU) X
+      ENDIF
       END
 
-      SUBROUTINE ZZRTC(B, N)
+      SUBROUTINE ZZRTC(B, N, M)
       IMPLICIT NONE
-      INTEGER*4 N
-      INTEGER I
+      INTEGER*4 N, M
       INTEGER*1 B(*)
       INTEGER*4 ZZRTON, ZZRTLU, ZZRTW(1)
       INTEGER*1 ZZRTY(1)
       COMMON /ZZRT/ ZZRTON, ZZRTLU, ZZRTW, ZZRTY
 !$OMP THREADPRIVATE(/ZZRT/)
       INTEGER*8 H1, H2, X
-      H1 = 1
-      H2 = 1
+      INTEGER I
+      SAVE H1, H2
+      IF (M .EQ. 1 .OR. M .EQ. 3) THEN
+         H1 = 1
+         H2 = 1
+      ENDIF
       DO 10 I = 1, N
          X = B(I)
          X = X + 128
          H1 = MOD(H1 * 1000003 + X, 2147483647)
          H2 = MOD(H2 * 999983 + X, 2147483629)
    10 CONTINUE
-      H1 = H1 * 65536 * 65536 + H2
-      WRITE (ZZRTLU) H1
+      IF (M .GE. 2) THEN
+         X = H1 * 65536 * 65536 + H2
+         WRITE (ZZRTLU) X
+      ENDIF
       END
 ";
 
@@ -1934,9 +2076,12 @@ mod tests {
         assert!(t.contains("!$OMP THREADPRIVATE(/ZZRT/)"));
         assert!(t.contains("CALL ZZRTB('CALC','E')"));
         assert!(t.contains("CALL ZZRTV('/STATE/U',1_ZZRTK,INT(SIZE(U),ZZRTK),INT(STORAGE_SIZE(U)/8,ZZRTK))\n      IF(ZZRTON.EQ.2)THEN\n      WRITE(ZZRTLU)U\n"));
-        assert!(t.contains("CALL ZZRTD(TRANSFER((/U/),ZZRTW),INT(SIZE(U)*(STORAGE_SIZE(U)/32),ZZRTK))"));
+        // named arrays hashed in slabs
+        assert!(t.contains("CALL ZZRTD(ZZRTW,0_ZZRTK,1_ZZRTK,1_ZZRTK)"), "{t}");
+        assert!(t.contains("DO ZZRTI=LBOUND(U,1),UBOUND(U,1),65536"), "{t}");
+        assert!(t.contains("CALL ZZRTD(TRANSFER(U(ZZRTI:MIN(ZZRTI+65535,UBOUND(U,1))),ZZRTW),"), "{t}");
         assert!(t.contains("CALL ZZRTV('N',2_ZZRTK,INT(1,ZZRTK),INT(STORAGE_SIZE(N)/8,ZZRTK))"));
-        assert!(t.contains("CALL ZZRTC(TRANSFER(N,ZZRTY),INT(1*(STORAGE_SIZE(N)/8),ZZRTK))"));
+        assert!(t.contains("CALL ZZRTC(TRANSFER(N,ZZRTY),INT(1*(STORAGE_SIZE(N)/8),ZZRTK),3_ZZRTK)"), "{t}");
         assert!(t.contains("'F',1_ZZRTK,INT(SIZE(F(1:(1)+0))"), "assumed size slice");
         assert!(t.contains("      IF(N.LE.0)THEN"));
         assert!(t.contains("100   CONTINUE"));
@@ -2034,6 +2179,48 @@ end subroutine
         let e = t.find("ZZRTB('S','E')").unwrap();
         assert!(e < t.find("!$omp parallel do").unwrap(), "{t}");
         assert!(t.find("ZZRTB('S','X')").unwrap() > t.find("!$omp end parallel do").unwrap(), "{t}");
+    }
+
+    #[test]
+    fn semicolons() {
+        let src = "subroutine s(x, y)
+  real :: x; real :: y
+  if (x < 0) return; y = 1
+  x = 2 ! a; b
+end subroutine
+";
+        let (t, _) = run(src, Form::Free);
+        assert!(t.contains("CALL ZZRTV('Y',1_ZZRTK"), "decl after ';': {t}");
+        assert!(t.contains("RETURN 
+      ENDIF
+  y = 1
+"), "{t}");
+        assert!(t.contains("x = 2 ! a; b"));
+    }
+
+    #[test]
+    fn wide_fixed_and_include_implicit() {
+        let dir = std::env::temp_dir().join(format!("zure_inc_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("imp.inc"), "      IMPLICIT NONE
+      INTEGER N
+").unwrap();
+        let src = "      SUBROUTINE S(N)
+      INCLUDE 'imp.inc'
+      N = 1
+      END
+";
+        let g = Globals::default();
+        let o = Opts { assumed_size: 1, runtime: false };
+        let r = instrument(src, Form::Fixed, "a", &dir, &[], &g, &|_| true, &o).unwrap();
+        assert!(r.text.contains("INCLUDE 'imp.inc'
+      INTEGER*4 ZZRTON"), "{}", r.text);
+        let long = format!("      X = 1.0{}+ Y", " ".repeat(70));
+        set_fixed_len(&["-ffixed-line-length-132".into()]);
+        let wide = statements(&[long.clone()], Form::Fixed)[0].ns.clone();
+        set_fixed_len(&[]);
+        assert!(wide.ends_with("+Y"), "{wide}");
+        assert!(!statements(&[long], Form::Fixed)[0].ns.contains('Y'));
     }
 
     #[test]

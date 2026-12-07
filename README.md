@@ -12,13 +12,13 @@ A TUI tool that builds and runs the same Fortran program with several compilers 
 
 - Works on existing programs as they are: describe the sources, the run command and the output files in `zure.toml`
 - Existing build systems such as Make / CMake / fpm can be used (`project.build`)
-- Outputs are compared as numbers (formatting differences such as `1.0D+00`, `-0.0` and `0.123-100` are absorbed). Besides text, Fortran unformatted, raw binary, NetCDF (`ncdump`), HDF5 (`h5dump`) and any conversion command are supported
+- Outputs are compared as numbers (formatting differences such as `1.0D+00`, `-0.0` and `0.123-100` are absorbed). Besides text, Fortran unformatted (endianness, 4/8-byte record markers and subrecords detected automatically), raw binary, NetCDF (`ncdump`), HDF5 (`h5dump`) and any conversion command are supported
 - Judged by absolute error, relative error and ULP. Values near zero are judged against a per-column scale (`auto_abs`), and unwanted lines can be excluded with regular expressions
 - A noise floor is estimated from repeated baseline runs and "equivalent builds"; only drift beyond it is judged ZURE (`run` and `locate` use the same judgment)
 - Root-cause search (`locate`)
   1. File search: links objects built with baseline / target flags together and finds the minimal set of sources causing the drift by delta debugging (ddmin)
   2. Subroutine trace: instruments the sources automatically, records arguments, COMMON, module variables and host variables at entry and exit, and finds the first call that drifts
-- Supports fixed-form FORTRAN 77 (COMMON, INCLUDE, implicit typing, statement functions, ENTRY, labeled RETURN/END) through modern Fortran (modules, derived types, `allocatable`/`pointer`/`optional`, `contains`). `.F`/`.F90` files containing `#ifdef` are preprocessed first
+- Supports fixed-form FORTRAN 77 (COMMON, INCLUDE, implicit typing, statement functions, ENTRY, labeled RETURN/END) through modern Fortran (modules, derived types, `allocatable`/`pointer`/`optional`, `contains`). `.F`/`.F90` files containing `#ifdef` are preprocessed first. `;`-separated statements and wide fixed form (`-ffixed-line-length-N`, `-132`, `-extend-source` in the build flags) are handled
 - Works with OpenMP (master thread only is recorded) and MPI (one file per rank)
 - Compiled objects are cached by content hash, and independent files are compiled in parallel
 
@@ -158,7 +158,7 @@ skip_files = false
   - Derived types expanded into numeric components (including `EXTENDS`, two levels deep)
   - `allocatable` / `pointer` / `optional` recorded after checking `ALLOCATED` / `ASSOCIATED` / `PRESENT`
   - The first `assumed_size` elements of assumed-size arrays (`*`)
-- Traces are binary. A first pass records only a per-variable digest (position-dependent 64-bit hash) to find the first mismatch; from there, `window` records are written in full and compared. Trace integers are fixed at 4 bytes, so `-fdefault-integer-8` / `-i8` builds work too
+- Traces are binary. A first pass records only a per-variable digest (position-dependent 64-bit hash) to find the first mismatch (`-0.0` and `+0.0` hash equal, and large arrays are hashed slab by slab without a full copy); from there, `window` records are written in full and compared. Trace integers are fixed at 4 bytes, so `-fdefault-integer-8` / `-i8` builds work too
 - The first drifting record is reported
   - Drift at exit: the cause is inside that subroutine
   - Drift at entry: the cause is a value computed earlier by the caller

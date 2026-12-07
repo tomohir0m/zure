@@ -87,6 +87,8 @@ struct Cx<'a> {
 
 impl<'a> Cx<'a> {
     fn new(cfg: &'a Config) -> Result<Self> {
+        let all: Vec<String> = cfg.builds.iter().flat_map(|b| b.flags.iter().cloned()).collect();
+        fortran::set_fixed_len(&all);
         let (files, deps) = fortran::module_order(&cfg.sources()?);
         let mut incs = cfg.include_dirs();
         for s in &files {

@@ -4,10 +4,9 @@ use crate::compare::{Output, RunData};
 use crate::config::{Build, Config, OutSpec};
 use crate::numparse::{parse_text, Line};
 use anyhow::{anyhow, bail, Context, Result};
-use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
 use std::collections::BTreeMap;
 use std::fs;
-use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -83,24 +82,31 @@ pub fn compile_all(
             }
         }
     }
+    let version = compiler_version(&tc.cmd);
     let mut keys = vec![0u64; n];
     for i in 0..n {
-        let mut h = DefaultHasher::new();
-        tc.cmd.hash(&mut h);
-        srcs[i].flags.hash(&mut h);
-        srcs[i].path.hash(&mut h);
-        incs.hash(&mut h);
+        let mut h = Key::default();
+        h.add(tc.cmd.as_bytes());
+        h.add(version.as_bytes());
+        h.add(tc.mod_flag.as_deref().unwrap_or("").as_bytes());
+        for f in &srcs[i].flags {
+            h.add(f.as_bytes());
+        }
+        h.add(srcs[i].path.to_string_lossy().as_bytes());
+        for d in incs {
+            h.add(d.to_string_lossy().as_bytes());
+        }
         let text = match &srcs[i].text {
             Some(t) => t.as_bytes().to_vec(),
             None => fs::read(&srcs[i].path).unwrap_or_default(),
         };
-        text.hash(&mut h);
+        h.add(&text);
         let dir = srcs[i].path.parent().unwrap_or(Path::new("."));
         hash_includes(&text, dir, incs, 0, &mut h);
         for &d in &deps[i] {
-            keys[d].hash(&mut h);
+            h.add(&keys[d].to_le_bytes());
         }
-        keys[i] = h.finish();
+        keys[i] = h.0;
     }
     let dirs: Vec<PathBuf> = keys.iter().map(|k| cache.join(format!("{k:016x}"))).collect();
     let max = level.iter().copied().max().unwrap_or(0);
@@ -135,8 +141,41 @@ pub fn compile_all(
     Ok(dirs.iter().map(|d| d.join("o.o")).collect())
 }
 
+/// FNV-1a over length-prefixed parts: stable across toolchains, unlike DefaultHasher.
+struct Key(u64);
+
+impl Default for Key {
+    fn default() -> Self {
+        Key(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+impl Key {
+    fn add(&mut self, b: &[u8]) {
+        for &x in (b.len() as u64).to_le_bytes().iter().chain(b) {
+            self.0 = (self.0 ^ x as u64).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+}
+
+/// `<cmd> --version` output, cached per command.
+fn compiler_version(cmd: &str) -> String {
+    static V: std::sync::OnceLock<Mutex<HashMap<String, String>>> = std::sync::OnceLock::new();
+    let m = V.get_or_init(Default::default);
+    if let Some(v) = m.lock().unwrap().get(cmd) {
+        return v.clone();
+    }
+    let v = Command::new(cmd)
+        .arg("--version")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    m.lock().unwrap().insert(cmd.to_string(), v.clone());
+    v
+}
+
 /// Hash INCLUDE / #include targets so edits to them invalidate the cache.
-fn hash_includes(text: &[u8], dir: &Path, incs: &[PathBuf], depth: usize, h: &mut DefaultHasher) {
+fn hash_includes(text: &[u8], dir: &Path, incs: &[PathBuf], depth: usize, h: &mut Key) {
     static RE: std::sync::OnceLock<regex::bytes::Regex> = std::sync::OnceLock::new();
     let re = RE.get_or_init(|| regex::bytes::Regex::new(r#"(?im)^[ \t]*(?:#[ \t]*include|include)[ \t]*['"<]([^'">\r\n]+)"#).unwrap());
     if depth > 8 {
@@ -145,9 +184,9 @@ fn hash_includes(text: &[u8], dir: &Path, incs: &[PathBuf], depth: usize, h: &mu
     for c in re.captures_iter(text) {
         let name = String::from_utf8_lossy(&c[1]).into_owned();
         let found = std::iter::once(dir.join(&name)).chain(incs.iter().map(|d| d.join(&name))).find_map(|p| fs::read(&p).ok().map(|t| (p, t)));
-        name.hash(h);
+        h.add(name.as_bytes());
         if let Some((p, t)) = found {
-            t.hash(h);
+            h.add(&t);
             hash_includes(&t, p.parent().unwrap_or(dir), incs, depth + 1, h);
         }
     }
@@ -274,7 +313,8 @@ fn sync_tree(src: &Path, dst: &Path, base: &Path, pats: &[glob::Pattern]) -> Res
         } else {
             let new = fs::read(&p)?;
             if fs::read(&d).ok().as_deref() != Some(&new[..]) {
-                fs::write(&d, &new)?;
+                // fs::copy keeps permission bits (build scripts stay executable)
+                fs::copy(&p, &d)?;
             }
         }
     }
@@ -412,32 +452,81 @@ pub fn run(cfg: &Config, exe: &Path, run_dir: &Path, env: &BTreeMap<String, Stri
     read_outputs(cfg, run_dir)
 }
 
-fn decode(b: &[u8], dtype: &str) -> Result<Vec<f64>> {
-    let (sz, f): (usize, fn(&[u8]) -> f64) = match dtype {
-        "f32" => (4, |c| f32::from_ne_bytes(c.try_into().unwrap()) as f64),
-        "i32" => (4, |c| i32::from_ne_bytes(c.try_into().unwrap()) as f64),
-        "i64" => (8, |c| i64::from_ne_bytes(c.try_into().unwrap()) as f64),
-        "f64" | "" => (8, |c| f64::from_ne_bytes(c.try_into().unwrap())),
+fn decode(b: &[u8], dtype: &str, big: bool) -> Result<Vec<f64>> {
+    let (sz, f): (usize, fn([u8; 8]) -> f64) = match dtype {
+        "f32" => (4, |c| f32::from_le_bytes(c[..4].try_into().unwrap()) as f64),
+        "i32" => (4, |c| i32::from_le_bytes(c[..4].try_into().unwrap()) as f64),
+        "i64" => (8, |c| i64::from_le_bytes(c) as f64),
+        "f64" | "" => (8, f64::from_le_bytes),
         d => bail!("unknown dtype {d}"),
     };
-    Ok(b.chunks_exact(sz).map(f).collect())
+    Ok(b
+        .chunks_exact(sz)
+        .map(|c| {
+            let mut w = [0u8; 8];
+            w[..sz].copy_from_slice(c);
+            if big {
+                w[..sz].reverse();
+            }
+            f(w)
+        })
+        .collect())
 }
 
-fn read_unformatted(b: &[u8], dtype: &str) -> Result<Vec<Line>> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    let mut rec = 0;
-    while i + 4 <= b.len() {
-        let n = u32::from_ne_bytes(b[i..i + 4].try_into().unwrap()) as usize;
-        let end = i + 4 + n;
-        if end + 4 > b.len() || b[end..end + 4] != b[i..i + 4] {
-            bail!("not a sequential unformatted file (record {})", rec + 1);
-        }
-        rec += 1;
-        out.push(Line { no: rec, nums: decode(&b[i + 4..end], dtype)?, skel: format!("rec {n}") });
-        i = end + 4;
+fn big_endian(s: &OutSpec) -> Option<bool> {
+    match s.endian.as_deref() {
+        Some("big") => Some(true),
+        Some("little") => Some(false),
+        _ => None,
     }
-    Ok(out)
+}
+
+/// Split sequential records: `msz`-byte markers, negative length = more subrecords follow.
+fn records(b: &[u8], msz: usize, big: bool) -> Option<Vec<Vec<u8>>> {
+    let mark = |i: usize| -> Option<i64> {
+        let mut w = b.get(i..i + msz)?.to_vec();
+        if big {
+            w.reverse();
+        }
+        Some(if msz == 4 { i32::from_le_bytes(w.try_into().ok()?) as i64 } else { i64::from_le_bytes(w.try_into().ok()?) })
+    };
+    let mut out = Vec::new();
+    let mut cur = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        let m = mark(i)?;
+        let n = m.unsigned_abs() as usize;
+        let end = i.checked_add(msz + n)?;
+        if mark(end)?.unsigned_abs() as usize != n {
+            return None;
+        }
+        cur.extend_from_slice(&b[i + msz..end]);
+        i = end + msz;
+        if m >= 0 {
+            out.push(std::mem::take(&mut cur));
+        }
+    }
+    cur.is_empty().then_some(out)
+}
+
+fn read_unformatted(b: &[u8], dtype: &str, endian: Option<bool>) -> Result<Vec<Line>> {
+    let native = cfg!(target_endian = "big");
+    let orders = match endian {
+        Some(e) => vec![e],
+        None => vec![native, !native],
+    };
+    for msz in [4, 8] {
+        for &big in &orders {
+            if let Some(recs) = records(b, msz, big) {
+                let mut out = Vec::new();
+                for (k, r) in recs.iter().enumerate() {
+                    out.push(Line { no: k + 1, nums: decode(r, dtype, big)?, skel: format!("rec {}", r.len()) });
+                }
+                return Ok(out);
+            }
+        }
+    }
+    bail!("not a sequential unformatted file")
 }
 
 fn read_one(cfg: &Config, run_dir: &Path, s: &OutSpec) -> Result<Vec<Line>> {
@@ -461,12 +550,12 @@ fn read_one(cfg: &Config, run_dir: &Path, s: &OutSpec) -> Result<Vec<Line>> {
     let raw = fs::read(&p).with_context(|| format!("missing output {}", s.path))?;
     let dtype = s.dtype.as_deref().unwrap_or("f64");
     match fmt {
-        "raw" => Ok(decode(&raw, dtype)?
+        "raw" => Ok(decode(&raw, dtype, big_endian(s).unwrap_or(cfg!(target_endian = "big")))?
             .into_iter()
             .enumerate()
             .map(|(i, v)| Line { no: i + 1, nums: vec![v], skel: "#".into() })
             .collect()),
-        "unformatted" => read_unformatted(&raw, dtype),
+        "unformatted" => read_unformatted(&raw, dtype, big_endian(s)),
         _ => Ok(parse_text(&String::from_utf8_lossy(&raw), &ign)),
     }
 }
@@ -501,8 +590,28 @@ mod tests {
             }
             b.extend(16u32.to_ne_bytes());
         }
-        let l = read_unformatted(&b, "f64").unwrap();
+        let l = read_unformatted(&b, "f64", None).unwrap();
         assert_eq!(l.len(), 2);
         assert_eq!(l[1].nums, vec![3.0, 4.0]);
+    }
+
+    #[test]
+    fn unformatted_big_endian_8byte_subrecords() {
+        // big-endian, 8-byte markers, one record split into two subrecords
+        let mut b = Vec::new();
+        let sub = |b: &mut Vec<u8>, head: i64, tail: i64, vals: &[f64]| {
+            b.extend(head.to_be_bytes());
+            for v in vals {
+                b.extend(v.to_be_bytes());
+            }
+            b.extend(tail.to_be_bytes());
+        };
+        sub(&mut b, -8, 8, &[1.5]);
+        sub(&mut b, 8, -8, &[2.5]);
+        sub(&mut b, 8, 8, &[3.5]);
+        let l = read_unformatted(&b, "f64", None).unwrap();
+        assert_eq!(l.len(), 2);
+        assert_eq!(l[0].nums, vec![1.5, 2.5]);
+        assert_eq!(l[1].nums, vec![3.5]);
     }
 }
