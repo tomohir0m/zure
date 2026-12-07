@@ -1,0 +1,401 @@
+//! Interactive terminal UI.
+
+use crate::compare::Verdict;
+use crate::config::Config;
+use crate::engine::{self, BuildResult, Ev, LocateReport, Sink};
+use crate::report::{self, sci, ulp};
+use anyhow::Result;
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style, Stylize};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Cell, Paragraph, Row, Table, TableState, Wrap};
+use ratatui::{DefaultTerminal, Frame};
+use std::collections::BTreeMap;
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::Arc;
+use std::time::Duration;
+
+struct BRow {
+    label: String,
+    status: String,
+    result: Option<BuildResult>,
+}
+
+struct App {
+    cfg: Arc<Config>,
+    rows: Vec<BRow>,
+    state: TableState,
+    logs: Vec<String>,
+    locates: BTreeMap<String, LocateReport>,
+    busy: Option<String>,
+    noise: f64,
+    rx: Receiver<Ev>,
+    sink: Sink,
+    scroll: u16,
+    tick: usize,
+}
+
+const SPIN: [&str; 4] = ["|", "/", "-", "\\"];
+
+fn vcolor(v: Verdict) -> Style {
+    match v {
+        Verdict::Baseline => Style::new().fg(Color::Cyan),
+        Verdict::Identical | Verdict::Within => Style::new().fg(Color::Green),
+        Verdict::Noise => Style::new().fg(Color::Yellow),
+        Verdict::Zure => Style::new().fg(Color::Red).add_modifier(Modifier::BOLD),
+        Verdict::Failed => Style::new().fg(Color::Magenta),
+    }
+}
+
+impl App {
+    fn new(cfg: Config) -> Self {
+        let (tx, rx) = channel();
+        let sink: Sink = Arc::new(move |e| {
+            let _ = tx.send(e);
+        });
+        let prev = engine::load_results(&cfg);
+        let rows = (0..cfg.builds.len())
+            .map(|i| {
+                let label = cfg.label(i);
+                let result = prev.as_ref().and_then(|p| p.builds.iter().find(|b| b.label == label).cloned());
+                BRow { label, status: String::new(), result }
+            })
+            .collect();
+        let mut state = TableState::default();
+        state.select(Some(0));
+        App {
+            noise: prev.as_ref().map_or(0.0, |p| p.noise_max),
+            locates: prev.map(|p| p.locates).unwrap_or_default(),
+            cfg: Arc::new(cfg),
+            rows,
+            state,
+            logs: vec![],
+            busy: None,
+            rx,
+            sink,
+            scroll: 0,
+            tick: 0,
+        }
+    }
+
+    fn log(&mut self, s: String) {
+        for l in s.lines() {
+            self.logs.push(l.to_string());
+        }
+        let n = self.logs.len();
+        if n > 500 {
+            self.logs.drain(..n - 500);
+        }
+    }
+
+    fn sel(&self) -> usize {
+        self.state.selected().unwrap_or(0)
+    }
+
+    fn run(&mut self) {
+        if self.busy.is_some() {
+            return;
+        }
+        self.busy = Some("run".into());
+        for r in &mut self.rows {
+            r.status = "queued".into();
+            r.result = None;
+        }
+        self.log("run: start".into());
+        let (cfg, sink) = (self.cfg.clone(), self.sink.clone());
+        std::thread::spawn(move || {
+            let r = engine::run_all(&cfg, &sink);
+            sink(Ev::Done(r.err().map(|e| format!("{e:#}"))));
+        });
+    }
+
+    fn locate(&mut self) {
+        if self.busy.is_some() {
+            return;
+        }
+        let i = self.sel();
+        if i == self.cfg.baseline() {
+            self.log("baseline selected: pick a target build".into());
+            return;
+        }
+        let label = self.rows[i].label.clone();
+        self.busy = Some(format!("locate {label}"));
+        self.rows[i].status = "locating".into();
+        self.scroll = 0;
+        let (cfg, sink) = (self.cfg.clone(), self.sink.clone());
+        std::thread::spawn(move || match engine::locate(&cfg, &label, &sink) {
+            Ok(r) => {
+                sink(Ev::Locate(r));
+                sink(Ev::Done(None));
+            }
+            Err(e) => sink(Ev::Done(Some(format!("{e:#}")))),
+        });
+    }
+
+    fn report(&mut self) {
+        match engine::load_results(&self.cfg) {
+            Some(r) => {
+                let p = self.cfg.root.join("zure-report.md");
+                match std::fs::write(&p, report::markdown(&self.cfg, &r)) {
+                    Ok(_) => self.log(format!("report written: {}", p.display())),
+                    Err(e) => self.log(format!("report: {e}")),
+                }
+            }
+            None => self.log("no results yet: press r".into()),
+        }
+    }
+
+    fn pump(&mut self) {
+        while let Ok(e) = self.rx.try_recv() {
+            match e {
+                Ev::Log(s) => self.log(s),
+                Ev::Status(l, s) => {
+                    if let Some(r) = self.rows.iter_mut().find(|r| r.label == l) {
+                        r.status = s;
+                    }
+                }
+                Ev::Result(b) => {
+                    if let Some(r) = self.rows.iter_mut().find(|r| r.label == b.label) {
+                        r.status.clear();
+                        r.result = Some(b);
+                    }
+                }
+                Ev::Noise(n) => self.noise = n,
+                Ev::Locate(rep) => {
+                    for l in report::locate_text(&rep).lines() {
+                        self.logs.push(l.to_string());
+                    }
+                    self.locates.insert(rep.target.clone(), rep);
+                }
+                Ev::Done(err) => {
+                    if let Some(e) = err {
+                        self.log(format!("error: {e}"));
+                    }
+                    let what = self.busy.take().unwrap_or_default();
+                    self.log(format!("{what}: done"));
+                    for r in &mut self.rows {
+                        if r.result.is_some() || r.status == "locating" {
+                            r.status.clear();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn draw(&mut self, f: &mut Frame) {
+        let n = self.rows.len() as u16;
+        let [title, table, detail, logs, keys] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(n + 3),
+            Constraint::Min(8),
+            Constraint::Length(9),
+            Constraint::Length(1),
+        ])
+        .areas(f.area());
+
+        let status = match &self.busy {
+            Some(b) => format!("  {} {b}", SPIN[self.tick % 4]),
+            None => String::new(),
+        };
+        f.render_widget(
+            Line::from(vec![
+                Span::styled(" zure ", Style::new().bg(Color::Red).fg(Color::White).bold()),
+                Span::raw(format!(" {}  baseline: {}", self.cfg.name(), self.cfg.label(self.cfg.baseline()))),
+                Span::styled(status, Style::new().fg(Color::Yellow)),
+            ]),
+            title,
+        );
+
+        self.draw_table(f, table);
+        let [left, right] =
+            Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).areas(detail);
+        self.draw_values(f, left);
+        self.draw_locate(f, right);
+
+        let h = logs.height.saturating_sub(2) as usize;
+        let start = self.logs.len().saturating_sub(h);
+        let text: Vec<Line> = self.logs[start..].iter().map(|l| Line::raw(l.as_str())).collect();
+        f.render_widget(Paragraph::new(text).block(Block::bordered().title(" log ")), logs);
+
+        f.render_widget(
+            Line::from(" r run   l locate   p report   ↑↓ select   PgUp/PgDn scroll   q quit")
+                .style(Style::new().fg(Color::DarkGray)),
+            keys,
+        );
+    }
+
+    fn draw_table(&mut self, f: &mut Frame, area: Rect) {
+        let header = Row::new(["build", "status", "max_abs", "max_rel", "max_ulp", "differ", "verdict"])
+            .style(Style::new().bold().fg(Color::Gray));
+        let rows: Vec<Row> = self
+            .rows
+            .iter()
+            .map(|r| {
+                let (abs, rel, u, nd, v) = match &r.result {
+                    Some(b) => match &b.diff {
+                        Some(d) => (
+                            sci(d.max_abs),
+                            sci(d.max_rel),
+                            ulp(d.max_ulp),
+                            format!("{}/{}", d.n_differ, d.n_values),
+                            Some(b.verdict),
+                        ),
+                        None => ("-".into(), "-".into(), "-".into(), "-".into(), Some(b.verdict)),
+                    },
+                    None => (String::new(), String::new(), String::new(), String::new(), None),
+                };
+                let st = if r.status.is_empty() || r.status == "done" {
+                    String::new()
+                } else {
+                    format!("{} {}", SPIN[self.tick % 4], r.status)
+                };
+                let vcell = match v {
+                    Some(v) => Cell::from(v.text()).style(vcolor(v)),
+                    None => Cell::from(""),
+                };
+                Row::new(vec![
+                    Cell::from(r.label.clone()),
+                    Cell::from(st).style(Style::new().fg(Color::Yellow)),
+                    Cell::from(abs),
+                    Cell::from(rel),
+                    Cell::from(u),
+                    Cell::from(nd),
+                    vcell,
+                ])
+            })
+            .collect();
+        let w = self.rows.iter().map(|r| r.label.len()).max().unwrap_or(10).max(10) as u16;
+        let noise = if self.noise > 0.0 { format!(" noise floor {} ", sci(self.noise)) } else { String::new() };
+        let t = Table::new(
+            rows,
+            [
+                Constraint::Length(w + 1),
+                Constraint::Length(14),
+                Constraint::Length(9),
+                Constraint::Length(9),
+                Constraint::Length(9),
+                Constraint::Length(13),
+                Constraint::Min(18),
+            ],
+        )
+        .header(header)
+        .block(Block::bordered().title(" builds ").title_bottom(noise))
+        .row_highlight_style(Style::new().bg(Color::DarkGray))
+        .highlight_symbol("▶ ");
+        f.render_stateful_widget(t, area, &mut self.state);
+    }
+
+    fn draw_values(&self, f: &mut Frame, area: Rect) {
+        let r = &self.rows[self.sel()];
+        let mut lines: Vec<Line> = Vec::new();
+        match &r.result {
+            None => lines.push(Line::raw("no result")),
+            Some(b) => {
+                if let Some(e) = &b.error {
+                    lines.extend(e.lines().map(|l| Line::raw(l.to_string()).fg(Color::Magenta)));
+                }
+                if b.verdict == Verdict::Baseline {
+                    lines.push(Line::raw("reference build"));
+                }
+                if let Some(d) = &b.diff {
+                    if let Some(s) = &d.structural {
+                        lines.push(Line::raw(format!("structure: {s}")).fg(Color::Red));
+                    }
+                    lines.push(Line::raw(format!(
+                        "{} values, {} differ, {} beyond tol, {} noise",
+                        d.n_values, d.n_differ, d.n_fail, d.n_noise
+                    )));
+                    if let Some(ff) = &d.first_fail {
+                        lines.push(Line::raw(format!("first fail: {} line {} col {}", ff.output, ff.line, ff.col)));
+                    }
+                    lines.push(Line::raw(""));
+                    for w in &d.worst {
+                        lines.push(Line::raw(format!("{}:{}:{}", w.output, w.line, w.col)).fg(Color::Cyan));
+                        lines.push(Line::raw(format!("  base {:.15e}", w.base)));
+                        lines.push(Line::raw(format!("  targ {:.15e}", w.target)));
+                        lines.push(Line::raw(format!("  rel {}  ulp {}", sci(w.rel), ulp(w.ulp))).fg(Color::DarkGray));
+                    }
+                }
+            }
+        }
+        f.render_widget(
+            Paragraph::new(lines)
+                .block(Block::bordered().title(format!(" {} ", r.label)))
+                .scroll((self.scroll, 0)),
+            area,
+        );
+    }
+
+    fn draw_locate(&self, f: &mut Frame, area: Rect) {
+        let r = &self.rows[self.sel()];
+        let text: Vec<Line> = match self.locates.get(&r.label) {
+            Some(l) => report::locate_text(l)
+                .lines()
+                .map(|s| {
+                    let line = Line::raw(s.to_string());
+                    if s.starts_with('→') {
+                        line.fg(Color::Red).bold()
+                    } else if s.starts_with("hint") {
+                        line.fg(Color::Yellow)
+                    } else {
+                        line
+                    }
+                })
+                .collect(),
+            None => vec![Line::raw("press l to locate the origin of the zure").fg(Color::DarkGray)],
+        };
+        f.render_widget(
+            Paragraph::new(text)
+                .wrap(Wrap { trim: false })
+                .block(Block::bordered().title(" locate "))
+                .scroll((self.scroll, 0)),
+            area,
+        );
+    }
+}
+
+pub fn run(cfg: Config) -> Result<()> {
+    let mut app = App::new(cfg);
+    if app.rows.iter().all(|r| r.result.is_none()) {
+        app.run();
+    }
+    let mut term = ratatui::init();
+    let res = main_loop(&mut term, &mut app);
+    ratatui::restore();
+    res
+}
+
+fn main_loop(term: &mut DefaultTerminal, app: &mut App) -> Result<()> {
+    loop {
+        app.pump();
+        term.draw(|f| app.draw(f))?;
+        app.tick += 1;
+        if !event::poll(Duration::from_millis(120))? {
+            continue;
+        }
+        let Event::Key(k) = event::read()? else { continue };
+        if k.kind != KeyEventKind::Press {
+            continue;
+        }
+        let n = app.rows.len();
+        match k.code {
+            KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
+            KeyCode::Char('r') => app.run(),
+            KeyCode::Char('l') | KeyCode::Enter => app.locate(),
+            KeyCode::Char('p') => app.report(),
+            KeyCode::Down | KeyCode::Char('j') => {
+                app.state.select(Some((app.sel() + 1) % n));
+                app.scroll = 0;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                app.state.select(Some((app.sel() + n - 1) % n));
+                app.scroll = 0;
+            }
+            KeyCode::PageDown => app.scroll = app.scroll.saturating_add(5),
+            KeyCode::PageUp => app.scroll = app.scroll.saturating_sub(5),
+            _ => {}
+        }
+    }
+}

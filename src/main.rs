@@ -1,0 +1,146 @@
+mod build;
+mod compare;
+mod config;
+mod engine;
+mod fortran;
+mod numparse;
+mod report;
+mod trace;
+mod tui;
+
+use anyhow::{bail, Result};
+use clap::{Parser, Subcommand};
+use config::Config;
+use engine::{Ev, Sink};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+#[derive(Parser)]
+#[command(name = "zure", version, about = "Forensic numerical drift detector for Fortran")]
+struct Cli {
+    /// Config file
+    #[arg(short, long, global = true, default_value = config::FILE)]
+    config: PathBuf,
+    #[command(subcommand)]
+    cmd: Option<Cmd>,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Interactive dashboard (default)
+    Tui,
+    /// Build and run every combination, print the verdict table
+    Run {
+        #[arg(short, long)]
+        quiet: bool,
+    },
+    /// Find where a build starts to drift from the baseline
+    Locate { build: String },
+    /// Write a Markdown report from the last results
+    Report {
+        #[arg(short, long, default_value = "zure-report.md")]
+        output: PathBuf,
+    },
+    /// Write a starter zure.toml
+    Init,
+    /// Print the instrumented source of a file (debug)
+    Instrument { file: PathBuf },
+}
+
+fn stderr_sink(quiet: bool) -> Sink {
+    Arc::new(move |e| match e {
+        Ev::Log(s) if !quiet => eprintln!("{s}"),
+        Ev::Status(l, s) if !quiet => eprintln!("[{l}] {s}"),
+        _ => {}
+    })
+}
+
+fn main() {
+    if let Err(e) = real_main() {
+        eprintln!("error: {e:#}");
+        std::process::exit(2);
+    }
+}
+
+fn real_main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.cmd.unwrap_or(Cmd::Tui) {
+        Cmd::Init => init(&cli.config),
+        Cmd::Instrument { file } => {
+            let r = fortran::instrument(&file, &file.to_string_lossy(), &[], &|_| true)?;
+            print!("{}", r.text);
+            Ok(())
+        }
+        Cmd::Tui => tui::run(Config::load(&cli.config)?),
+        Cmd::Run { quiet } => {
+            let cfg = Config::load(&cli.config)?;
+            let r = engine::run_all(&cfg, &stderr_sink(quiet))?;
+            print!("{}", report::table(&r));
+            let bad = r.builds.iter().any(|b| matches!(b.verdict, compare::Verdict::Zure | compare::Verdict::Failed));
+            std::process::exit(if bad { 1 } else { 0 });
+        }
+        Cmd::Locate { build } => {
+            let cfg = Config::load(&cli.config)?;
+            let r = engine::locate(&cfg, &build, &stderr_sink(false))?;
+            print!("{}", report::locate_text(&r));
+            Ok(())
+        }
+        Cmd::Report { output } => {
+            let cfg = Config::load(&cli.config)?;
+            let Some(r) = engine::load_results(&cfg) else { bail!("no results: run `zure run` first") };
+            std::fs::write(&output, report::markdown(&cfg, &r))?;
+            println!("{}", output.display());
+            Ok(())
+        }
+    }
+}
+
+fn which(cmd: &str) -> bool {
+    std::process::Command::new(cmd)
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok()
+}
+
+fn init(path: &PathBuf) -> Result<()> {
+    if path.exists() {
+        bail!("{} already exists", path.display());
+    }
+    let mut srcs = Vec::new();
+    for pat in ["*.f", "*.for", "*.f90", "src/*.f", "src/*.for", "src/*.f90"] {
+        if glob::glob(pat)?.flatten().next().is_some() {
+            srcs.push(format!("\"{pat}\""));
+        }
+    }
+    if srcs.is_empty() {
+        srcs.push("\"src/*.f90\"".into());
+    }
+    let mut comps: Vec<&str> = ["gfortran", "flang-new", "flang", "ifx", "nvfortran"]
+        .into_iter()
+        .filter(|c| which(c))
+        .collect();
+    if comps.is_empty() {
+        comps.push("gfortran");
+    }
+    let mut builds = String::new();
+    let c0 = comps[0];
+    builds += &format!("[[build]]\ncompiler = \"{c0}\"\nflags = [\"-O0\"]\nbaseline = true\n\n");
+    builds += &format!("[[build]]\ncompiler = \"{c0}\"\nflags = [\"-O2\"]\n\n");
+    builds += &format!("[[build]]\ncompiler = \"{c0}\"\nflags = [\"-O3\", \"-ffast-math\"]\n\n");
+    for c in &comps[1..] {
+        builds += &format!("[[build]]\ncompiler = \"{c}\"\nflags = [\"-O2\"]\n\n");
+    }
+    let name = std::env::current_dir()?
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "project".into());
+    let text = config::TEMPLATE
+        .replace("NAME", &name)
+        .replace("SOURCES", &srcs.join(", "))
+        .replace("BUILDS\n", &builds);
+    std::fs::write(path, text)?;
+    println!("wrote {}", path.display());
+    Ok(())
+}

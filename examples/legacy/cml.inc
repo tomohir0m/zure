@@ -1,0 +1,6 @@
+      INTEGER NX
+      PARAMETER (NX=32)
+      DOUBLE PRECISION U, F, G, R, EPS
+      COMMON /STATE/ U(NX), F(NX)
+      COMMON /WORK/ G(NX)
+      COMMON /PARAM/ R, EPS

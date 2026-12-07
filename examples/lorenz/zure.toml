@@ -1,0 +1,25 @@
+[project]
+name = "lorenz"
+sources = ["lorenz_m.f90", "main.f90"]
+outputs = ["stdout"]
+
+[[build]]
+compiler = "gfortran"
+flags = ["-O0"]
+baseline = true
+
+[[build]]
+compiler = "gfortran"
+flags = ["-O2"]
+
+[[build]]
+label = "gfortran -O3fm"
+compiler = "gfortran"
+flags = ["-O3", "-ffast-math", "-march=native"]
+
+# [[build]]
+# compiler = "flang"
+# flags = ["-O2"]
+
+[compare]
+rel_tol = 1e-10

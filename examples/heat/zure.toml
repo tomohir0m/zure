@@ -1,0 +1,22 @@
+[project]
+name = "heat"
+sources = ["heat.f"]
+outputs = ["stdout"]
+
+[[build]]
+compiler = "gfortran"
+flags = ["-O0"]
+baseline = true
+
+[[build]]
+compiler = "gfortran"
+flags = ["-O2"]
+
+[[build]]
+label = "gfortran -O3fm"
+compiler = "gfortran"
+flags = ["-O3", "-ffast-math", "-march=native"]
+
+[compare]
+rel_tol = 1e-10
+ignore = ["elapsed"]
