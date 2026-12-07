@@ -183,4 +183,4 @@ cd examples/legacy && zure
 
 ## ライセンス
 
-MIT
+Apache-2.0
