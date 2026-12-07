@@ -446,7 +446,7 @@ mod snapshot {
         let mut s = String::new();
         let _ = write!(
             s,
-            r##"<svg xmlns="http://www.w3.org/2000/svg" width="{}" height="{}" font-family="Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="14"><rect width="100%" height="100%" rx="8" fill="#1e2128"/>"##,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="{0}" height="{1}" viewBox="0 0 {0} {1}" font-family="Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="14"><rect width="100%" height="100%" rx="8" fill="#1e2128"/>"##,
             w as f64 * cw + 24.0,
             h as f64 * lh + 24.0
         );
@@ -466,9 +466,13 @@ mod snapshot {
                 if let Some(bg) = hex(k.1, false) {
                     let _ = write!(s, r#"<rect x="{px:.1}" y="{py:.1}" width="{:.1}" height="{lh}" fill="{bg}"/>"#, n * cw);
                 }
-                if text.trim().is_empty() {
+                // trim: browsers drop edge spaces before applying textLength
+                let lead = text.chars().take_while(|c| *c == ' ').count();
+                let body = text.trim();
+                if body.is_empty() {
                     continue;
                 }
+                let (px, n) = (px + lead as f64 * cw, body.chars().count() as f64);
                 let fg = hex(k.0, true).unwrap();
                 let bold = if k.2 { r#" font-weight="bold""# } else { "" };
                 let _ = write!(
@@ -476,7 +480,7 @@ mod snapshot {
                     r#"<text x="{px:.1}" y="{:.1}" fill="{fg}"{bold} xml:space="preserve" textLength="{:.1}" lengthAdjust="spacingAndGlyphs">{}</text>"#,
                     py + 13.5,
                     n * cw,
-                    esc(&text)
+                    esc(body)
                 );
             }
         }
