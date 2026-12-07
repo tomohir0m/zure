@@ -2,6 +2,7 @@
 
 use crate::numparse::Line;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Tol {
@@ -192,30 +193,29 @@ pub fn noise_floor(base: &RunData, others: &[&RunData]) -> (Vec<f64>, Vec<String
     (floor, warn)
 }
 
-/// Max |value| per (output, column) of the baseline.
-fn column_max(base: &RunData) -> Vec<Vec<f64>> {
-    base.iter()
-        .map(|o| {
-            let mut m: Vec<f64> = Vec::new();
-            for l in &o.lines {
-                for (c, v) in l.nums.iter().enumerate() {
-                    if c >= m.len() {
-                        m.resize(c + 1, 0.0);
-                    }
-                    if v.is_finite() {
-                        m[c] = m[c].max(v.abs());
-                    }
+/// Max |value| per (output, line skeleton, column) of the baseline.
+fn column_max(base: &RunData) -> HashMap<(usize, &str), Vec<f64>> {
+    let mut m: HashMap<(usize, &str), Vec<f64>> = HashMap::new();
+    for (oi, o) in base.iter().enumerate() {
+        for l in &o.lines {
+            let v = m.entry((oi, l.skel.as_str())).or_default();
+            if v.len() < l.nums.len() {
+                v.resize(l.nums.len(), 0.0);
+            }
+            for (c, x) in l.nums.iter().enumerate() {
+                if x.is_finite() {
+                    v[c] = v[c].max(x.abs());
                 }
             }
-            m
-        })
-        .collect()
+        }
+    }
+    m
 }
 
 pub fn diff(base: &RunData, tgt: &RunData, tol: &Tol, noise: Option<&[f64]>, factor: f64) -> Diff {
     let mut d = Diff::default();
     d.structural = structural(base, tgt);
-    let cmax = if tol.auto_abs { column_max(base) } else { vec![] };
+    let cmax = if tol.auto_abs { column_max(base) } else { HashMap::new() };
     let mut k = 0;
     for (oi, (bo, to)) in base.iter().zip(tgt).enumerate() {
         for (bl, tl) in bo.lines.iter().zip(&to.lines) {
@@ -247,7 +247,7 @@ pub fn diff(base: &RunData, tgt: &RunData, tol: &Tol, noise: Option<&[f64]>, fac
                     noise: nf,
                 };
                 let ok = passes(&e, tol)
-                    || (tol.auto_abs && e.abs <= tol.rel * cmax.get(oi).and_then(|m| m.get(col)).copied().unwrap_or(0.0));
+                    || (tol.auto_abs && e.abs <= tol.rel * cmax.get(&(oi, bl.skel.as_str())).and_then(|m| m.get(col)).copied().unwrap_or(0.0));
                 if !ok {
                     if nf > 0.0 && e.abs <= factor * nf {
                         d.n_noise += 1;

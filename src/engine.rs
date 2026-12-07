@@ -332,7 +332,7 @@ fn traced_exe(
         if instrument[i] {
             let raw = String::from_utf8_lossy(&std::fs::read(p)?).into_owned();
             let src = if build::has_directives(&raw) {
-                build::preprocess(&tc.cmd, &cfg.preprocess_args(&b.compiler), &b.flags, &cx.incs, p)?
+                build::preprocess(&tc.cmd, &cfg.preprocess_args(&b.compiler), &file_flags[i], &cx.incs, p)?
             } else {
                 raw
             };
@@ -360,7 +360,7 @@ fn traced_exe(
     Ok(Traced { exe, units })
 }
 
-fn trace_run(cfg: &Config, exe: &Path, dir: &Path, env: &BTreeMap<String, String>, from: u64, lim: u64, dlim: u64) -> Result<(RunData, PathBuf)> {
+fn trace_run(cfg: &Config, exe: &Path, dir: &Path, env: &BTreeMap<String, String>, from: u64, lim: u64, dlim: i64) -> Result<(RunData, PathBuf)> {
     let run_dir = dir.join("run");
     let tr = run_dir.join("zure.trace");
     let mut env = env.clone();
@@ -381,18 +381,18 @@ fn trace_pair(cx: &Cx, base: (&Path, &Build), tgt: (&Path, &Build), dir: &Path, 
     let tol = Tol::from_cfg(&cfg.compare);
     let (from, lim, dlim) = if lc.digest {
         sink(Ev::Log("  digest pass".into()));
-        let (_, bt) = trace_run(cfg, base.0, &dir.join("base1"), &base.1.env, NEVER, 0, lc.trace_limit)?;
-        let (_, tt) = trace_run(cfg, tgt.0, &dir.join("target1"), &tgt.1.env, NEVER, 0, lc.trace_limit)?;
+        let (_, bt) = trace_run(cfg, base.0, &dir.join("base1"), &base.1.env, NEVER, 0, lc.trace_limit as i64)?;
+        let (tdata1, tt) = trace_run(cfg, tgt.0, &dir.join("target1"), &tgt.1.env, NEVER, 0, lc.trace_limit as i64)?;
         let (k, div, recs) = trace::digest_scan(&bt, &tt, lc.rank)?;
         match k {
             Some(k) => {
                 sink(Ev::Log(format!("  first digest mismatch at record {k}; full pass")));
-                (k, lc.window, 0)
+                // headers only before k
+                (k, lc.window, -1)
             }
             None => {
-                let (data, _) = trace_run(cfg, tgt.0, &dir.join("target1x"), &tgt.1.env, NEVER, 0, 1)?;
                 let res = TraceResult { records: recs, divergence: div, ..Default::default() };
-                return Ok((res, data));
+                return Ok((res, tdata1));
             }
         }
     } else {

@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 enum Data {
     Full { esz: usize, bytes: Vec<u8> },
-    Digest(i32),
+    Digest(i64),
 }
 
 struct Var {
@@ -96,11 +96,11 @@ impl Reader {
             let label = String::from_utf8_lossy(&self.bytes(l as usize)?).to_string();
             let code = self.need()?;
             let n = self.need()?.max(0) as usize;
+            let esz = self.need()?.max(0) as usize;
             let data = if mode == 2 {
-                let esz = self.need()?.max(0) as usize;
                 Data::Full { esz, bytes: self.bytes(n * esz)? }
             } else {
-                Data::Digest(self.need()?)
+                Data::Digest(i64::from_ne_bytes(self.bytes(8)?.try_into().unwrap()))
             };
             vars.push(Var { label, code, n, data });
         }
@@ -407,13 +407,14 @@ mod tests {
             w(out, *code);
             let n = if *code == 3 { vals.len() / 2 } else { vals.len() };
             w(out, n as i32);
+            w(out, if *code == 3 { 16 } else { 8 });
             if mode == 2 {
-                w(out, if *code == 3 { 16 } else { 8 });
                 for v in *vals {
                     out.extend(v.to_ne_bytes());
                 }
             } else {
-                w(out, vals.iter().fold(0i32, |a, v| a ^ (v.to_bits() as i32) ^ ((v.to_bits() >> 32) as i32)));
+                let h = vals.iter().fold(1i64, |a, v| a.wrapping_mul(1_000_003) ^ v.to_bits() as i64);
+                out.extend(h.to_ne_bytes());
             }
         }
     }

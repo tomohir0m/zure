@@ -90,10 +90,13 @@ pub fn compile_all(
         srcs[i].flags.hash(&mut h);
         srcs[i].path.hash(&mut h);
         incs.hash(&mut h);
-        match &srcs[i].text {
-            Some(t) => t.hash(&mut h),
-            None => fs::read(&srcs[i].path).unwrap_or_default().hash(&mut h),
-        }
+        let text = match &srcs[i].text {
+            Some(t) => t.as_bytes().to_vec(),
+            None => fs::read(&srcs[i].path).unwrap_or_default(),
+        };
+        text.hash(&mut h);
+        let dir = srcs[i].path.parent().unwrap_or(Path::new("."));
+        hash_includes(&text, dir, incs, 0, &mut h);
         for &d in &deps[i] {
             keys[d].hash(&mut h);
         }
@@ -130,6 +133,24 @@ pub fn compile_all(
         }
     }
     Ok(dirs.iter().map(|d| d.join("o.o")).collect())
+}
+
+/// Hash INCLUDE / #include targets so edits to them invalidate the cache.
+fn hash_includes(text: &[u8], dir: &Path, incs: &[PathBuf], depth: usize, h: &mut DefaultHasher) {
+    static RE: std::sync::OnceLock<regex::bytes::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| regex::bytes::Regex::new(r#"(?im)^[ \t]*(?:#[ \t]*include|include)[ \t]*['"<]([^'">\r\n]+)"#).unwrap());
+    if depth > 8 {
+        return;
+    }
+    for c in re.captures_iter(text) {
+        let name = String::from_utf8_lossy(&c[1]).into_owned();
+        let found = std::iter::once(dir.join(&name)).chain(incs.iter().map(|d| d.join(&name))).find_map(|p| fs::read(&p).ok().map(|t| (p, t)));
+        name.hash(h);
+        if let Some((p, t)) = found {
+            t.hash(h);
+            hash_includes(&t, p.parent().unwrap_or(dir), incs, depth + 1, h);
+        }
+    }
 }
 
 fn compile_one(tc: &Toolchain, src: &Src, dir: &Path, depdirs: &[&Path], incs: &[PathBuf]) -> Result<()> {
@@ -187,8 +208,14 @@ pub fn link(cmd: &str, flags: &[String], objs: &[PathBuf], link_flags: &[String]
 pub fn preprocess(cmd: &str, args: &[String], flags: &[String], incs: &[PathBuf], src: &Path) -> Result<String> {
     let mut c = Command::new(cmd);
     c.args(args);
-    for f in flags {
-        if f.starts_with("-D") || f.starts_with("-U") || f.starts_with("-I") {
+    let mut it = flags.iter();
+    while let Some(f) = it.next() {
+        if matches!(f.as_str(), "-D" | "-U" | "-I") {
+            c.arg(f);
+            if let Some(v) = it.next() {
+                c.arg(v);
+            }
+        } else if f.starts_with("-D") || f.starts_with("-U") || f.starts_with("-I") {
             c.arg(f);
         }
     }
@@ -216,6 +243,14 @@ fn shell(cmd: &str) -> Command {
         let mut c = Command::new("sh");
         c.arg("-c").arg(cmd);
         c
+    }
+}
+
+fn quote(s: &str) -> String {
+    if cfg!(windows) {
+        format!("\"{s}\"")
+    } else {
+        format!("'{}'", s.replace('\'', r"'\''"))
     }
 }
 
@@ -418,7 +453,7 @@ fn read_one(cfg: &Config, run_dir: &Path, s: &OutSpec) -> Result<Vec<Line>> {
         if !p.exists() {
             bail!("missing output {}", s.path);
         }
-        let mut c = shell(&f.replace("{file}", &p.to_string_lossy()));
+        let mut c = shell(&f.replace("{file}", &quote(&p.to_string_lossy())));
         c.current_dir(run_dir);
         let text = exec(&mut c, &format!("filter for {}", s.path))?;
         return Ok(parse_text(&text, &ign));

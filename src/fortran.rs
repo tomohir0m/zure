@@ -1396,7 +1396,7 @@ fn candidates(u: &Unit, args: &[String], all: &HashMap<usize, &Unit>, g: &Global
     out
 }
 
-fn traced(u: &Unit, args: &[String], all: &HashMap<usize, &Unit>, g: &Globals, ex: &Ex, unit_names: &HashSet<String>) -> (Vec<TVar>, Vec<TVar>) {
+fn traced(u: &Unit, args: &[String], res: &str, all: &HashMap<usize, &Unit>, g: &Globals, ex: &Ex, unit_names: &HashSet<String>) -> (Vec<TVar>, Vec<TVar>) {
     let mut entry = Vec::new();
     let mut exit = Vec::new();
     for c in candidates(u, args, all, g, unit_names) {
@@ -1408,9 +1408,10 @@ fn traced(u: &Unit, args: &[String], all: &HashMap<usize, &Unit>, g: &Globals, e
         exit.extend(v);
     }
     if u.kind == Kind::Func {
-        let r = u.result.clone().unwrap_or_else(|| u.name.clone());
+        let r = res.to_string();
         let d = u.decls.get(&r).cloned().unwrap_or_default();
-        let ty = d.ty.clone().or(u.header_ty.clone()).or_else(|| u.ty_of(&r));
+        let hty = if r == u.result.clone().unwrap_or_else(|| u.name.clone()) { u.header_ty.clone() } else { None };
+        let ty = d.ty.clone().or(hty).or_else(|| u.ty_of(&r));
         if let Some(ty) = ty {
             ex.expand(format!("={r}"), r, &d, &ty, &[], None, 0, &mut exit);
         }
@@ -1462,13 +1463,19 @@ fn trace_block(form: Form, unit: &str, tag: char, vars: &[TVar]) -> Vec<String> 
         }
         let e = &t.expr;
         let n = if t.array { format!("SIZE({e})") } else { "1".into() };
-        let head = format!("WRITE(ZZRTLU){},'{}',{},{n}", t.label.len(), t.label, t.code);
+        v.extend(emit(form, None, &format!("CALL ZZRTV('{}',{},{n},STORAGE_SIZE({e})/8)", t.label, t.code)));
         v.extend(emit(form, None, "IF(ZZRTON.EQ.2)THEN"));
-        v.extend(emit(form, None, &format!("{head},STORAGE_SIZE({e})/8,{e}")));
+        v.extend(emit(form, None, &format!("WRITE(ZZRTLU){e}")));
         v.extend(emit(form, None, "ELSE"));
         // array constructor: contiguous copy (TRANSFER on strided sections is unreliable)
         let de = if t.array { format!("(/{e}/)") } else { e.clone() };
-        v.extend(emit(form, None, &format!("{head},IPARITY(TRANSFER({de},(/0/)))")));
+        // real/complex: 4-byte words; integer/logical: bytes (no padding)
+        let h = if matches!(t.code, 1 | 3) {
+            format!("CALL ZZRTD(TRANSFER({de},ZZRTW),{n}*(STORAGE_SIZE({e})/32))")
+        } else {
+            format!("CALL ZZRTC(TRANSFER({de},ZZRTY),{n}*(STORAGE_SIZE({e})/8))")
+        };
+        v.extend(emit(form, None, &h));
         v.extend(emit(form, None, "ENDIF"));
         for _ in &t.guards {
             v.extend(emit(form, None, "ENDIF"));
@@ -1478,11 +1485,15 @@ fn trace_block(form: Form, unit: &str, tag: char, vars: &[TVar]) -> Vec<String> 
     v
 }
 
-fn rt_decls(form: Form) -> Vec<String> {
-    let mut v = emit(form, None, "INTEGER ZZRTON,ZZRTLU");
-    v.extend(emit(form, None, "COMMON /ZZRT/ ZZRTON,ZZRTLU"));
+fn rt_decls(form: Form, entries: bool) -> Vec<String> {
+    let mut v = emit(form, None, "INTEGER*4 ZZRTON,ZZRTLU,ZZRTW(1)");
+    v.extend(emit(form, None, "INTEGER*1 ZZRTY(1)"));
+    v.extend(emit(form, None, "COMMON /ZZRT/ ZZRTON,ZZRTLU,ZZRTW,ZZRTY"));
     v.push("!$OMP THREADPRIVATE(/ZZRT/)".into());
-    v.extend(emit(form, None, "EXTERNAL ZZRTB"));
+    v.extend(emit(form, None, "EXTERNAL ZZRTB,ZZRTV,ZZRTD,ZZRTC"));
+    if entries {
+        v.extend(emit(form, None, "INTEGER ZZRTEN"));
+    }
     v
 }
 
@@ -1588,7 +1599,8 @@ pub fn instrument(
             continue;
         }
         let (Some(anchor), Some(end)) = (u.anchor, u.end) else { continue };
-        let (ev, xv) = traced(u, &u.args, &all, globals, &ex, &unit_names);
+        let res = u.result.clone().unwrap_or_else(|| u.name.clone());
+        let (ev, xv) = traced(u, &u.args, &res, &all, globals, &ex, &unit_names);
         let mut params = globals.params.clone();
         params.extend(u.params.iter().map(|(k, v)| (k.clone(), *v)));
         let mut dims = BTreeMap::new();
@@ -1599,21 +1611,32 @@ pub fn instrument(
         }
         infos.push(UnitInfo { name: u.name.clone(), file: rel.to_string(), dims });
 
-        after.entry(stmts[anchor].last).or_default().extend(rt_decls(form));
+        let multi = !u.entries.is_empty();
+        after.entry(stmts[anchor].last).or_default().extend(rt_decls(form, multi));
         let exit_at = u.contains.unwrap_or(end);
         let entry_at = u.first_exec.unwrap_or(exit_at);
-        before.entry(insert_pos(&lines, stmts, entry_at)).or_default().extend(trace_block(form, &u.name, 'E', &ev));
-        let xb = trace_block(form, &u.name, 'X', &xv);
+        let mut eb = if multi { emit(form, None, "ZZRTEN=0") } else { vec![] };
+        eb.extend(trace_block(form, &u.name, 'E', &ev));
+        before.entry(insert_pos(&lines, stmts, entry_at)).or_default().extend(eb);
+        // exit block follows the entry point actually used
+        let mut xb = if multi { emit(form, None, "IF(ZZRTEN.EQ.0)THEN") } else { vec![] };
+        xb.extend(trace_block(form, &u.name, 'X', &xv));
 
-        for (si, ename, eargs) in &u.entries {
+        for (k, (si, ename, eargs)) in u.entries.iter().enumerate() {
             let st = &stmts[*si];
-            let (eev, _) = traced(u, eargs, &all, globals, &ex, &unit_names);
+            let (eev, exv) = traced(u, eargs, ename, &all, globals, &ex, &unit_names);
+            xb.extend(emit(form, None, &format!("ELSE IF(ZZRTEN.EQ.{})THEN", k + 1)));
+            xb.extend(trace_block(form, ename, 'X', &exv));
             let l = new_label();
             let mut out = emit(form, None, &format!("GOTO {l}"));
             out.extend(lines[st.first..=st.last].iter().cloned());
+            out.extend(emit(form, None, &format!("ZZRTEN={}", k + 1)));
             out.extend(trace_block(form, ename, 'E', &eev));
             out.extend(emit(form, Some(&l), "CONTINUE"));
             replace.insert(st.first, (st.last, out));
+        }
+        if multi {
+            xb.extend(emit(form, None, "ENDIF"));
         }
 
         for (si, r) in &u.returns {
@@ -1688,23 +1711,27 @@ pub fn instrument(
 }
 
 /// Trace runtime. Valid as both fixed and free form, F77 names, no modules.
-/// Writes a binary stream: event = -1, mode, tag, len, name; var = len, label, code, n, (esz, data | digest).
+/// Binary stream: event = -1, mode, tag, len, name; var = len, label, code, n, esz, (data | i64 digest).
 pub const RUNTIME: &str = "\
 !     zure trace runtime
       SUBROUTINE ZZRTB(NAME, TAG)
       IMPLICIT NONE
       CHARACTER*(*) NAME, TAG
-      INTEGER ZZRTON, ZZRTLU
-      COMMON /ZZRT/ ZZRTON, ZZRTLU
+      INTEGER*4 ZZRTON, ZZRTLU, ZZRTW(1)
+      INTEGER*1 ZZRTY(1)
+      COMMON /ZZRT/ ZZRTON, ZZRTLU, ZZRTW, ZZRTY
 !$OMP THREADPRIVATE(/ZZRT/)
-!$    INTEGER OMP_GET_THREAD_NUM
+!$    INTEGER*4 OMP_GET_THREAD_NUM
 !$    EXTERNAL OMP_GET_THREAD_NUM
       INTEGER*8 N, FROM, LIM, DLIM
+      INTEGER*4 M4, T4, L4
       INTEGER MODE, LU, L, ST, I
       CHARACTER*1024 PATH, BUF
       CHARACTER*20 EV(5)
+      CHARACTER*7 SR, AW
       SAVE N, FROM, LIM, DLIM, MODE, LU
       DATA N /0/, FROM /1/, LIM /0/, DLIM /0/, MODE /-1/, LU /0/
+      DATA SR /'REPLACE'/, AW /'WRITE'/
       DATA EV(1) /'OMPI_COMM_WORLD_RANK'/
       DATA EV(2) /'PMI_RANK'/
       DATA EV(3) /'PMIX_RANK'/
@@ -1730,23 +1757,87 @@ pub const RUNTIME: &str = "\
          IF (ST .EQ. 0 .AND. L .GT. 0) READ (BUF(1:L), *) LIM
          CALL GET_ENVIRONMENT_VARIABLE('ZURE_TRACE_DLIMIT', BUF, L, ST)
          IF (ST .EQ. 0 .AND. L .GT. 0) READ (BUF(1:L), *) DLIM
-         OPEN (NEWUNIT=LU, FILE=TRIM(PATH), ACCESS='STREAM')
+         OPEN(NEWUNIT=LU,FILE=PATH,ACCESS='STREAM',STATUS=SR,ACTION=AW)
          MODE = 1
       ENDIF
       IF (MODE .EQ. 0) RETURN
       N = N + 1
       IF (N .GE. FROM .AND. N - FROM .LT. LIM) THEN
          ZZRTON = 2
-      ELSE IF (N .LT. FROM .AND. (DLIM .LE. 0 .OR. N .LE. DLIM)) THEN
+      ELSE IF (N .LT. FROM .AND. DLIM .LT. 0) THEN
+         ZZRTON = 0
+      ELSE IF (N .LT. FROM .AND. (DLIM .EQ. 0 .OR. N .LE. DLIM)) THEN
          ZZRTON = 1
       ELSE
-         WRITE (LU) -3
+         M4 = -3
+         WRITE (LU) M4
          CLOSE (LU)
          MODE = 0
          RETURN
       ENDIF
       ZZRTLU = LU
-      WRITE (LU) -1, ZZRTON, ICHAR(TAG(1:1)), LEN(NAME), NAME
+      M4 = -1
+      T4 = ICHAR(TAG(1:1))
+      L4 = LEN(NAME)
+      WRITE (LU) M4, ZZRTON, T4, L4, NAME
+      END
+
+      SUBROUTINE ZZRTV(LABEL, CODE, N, ESZ)
+      IMPLICIT NONE
+      CHARACTER*(*) LABEL
+      INTEGER CODE, N, ESZ
+      INTEGER*4 ZZRTON, ZZRTLU, ZZRTW(1)
+      INTEGER*1 ZZRTY(1)
+      COMMON /ZZRT/ ZZRTON, ZZRTLU, ZZRTW, ZZRTY
+!$OMP THREADPRIVATE(/ZZRT/)
+      INTEGER*4 L4, C4, N4, E4
+      L4 = LEN(LABEL)
+      C4 = CODE
+      N4 = N
+      E4 = ESZ
+      WRITE (ZZRTLU) L4, LABEL, C4, N4, E4
+      END
+
+      SUBROUTINE ZZRTD(W, N)
+      IMPLICIT NONE
+      INTEGER N, I
+      INTEGER*4 W(*)
+      INTEGER*4 ZZRTON, ZZRTLU, ZZRTW(1)
+      INTEGER*1 ZZRTY(1)
+      COMMON /ZZRT/ ZZRTON, ZZRTLU, ZZRTW, ZZRTY
+!$OMP THREADPRIVATE(/ZZRT/)
+      INTEGER*8 H1, H2, X
+      H1 = 1
+      H2 = 1
+      DO 10 I = 1, N
+         X = W(I)
+         X = X + 2147483647 + 1
+         H1 = MOD(H1 * 1000003 + X, 2147483647)
+         H2 = MOD(H2 * 999983 + X, 2147483629)
+   10 CONTINUE
+      H1 = H1 * 65536 * 65536 + H2
+      WRITE (ZZRTLU) H1
+      END
+
+      SUBROUTINE ZZRTC(B, N)
+      IMPLICIT NONE
+      INTEGER N, I
+      INTEGER*1 B(*)
+      INTEGER*4 ZZRTON, ZZRTLU, ZZRTW(1)
+      INTEGER*1 ZZRTY(1)
+      COMMON /ZZRT/ ZZRTON, ZZRTLU, ZZRTW, ZZRTY
+!$OMP THREADPRIVATE(/ZZRT/)
+      INTEGER*8 H1, H2, X
+      H1 = 1
+      H2 = 1
+      DO 10 I = 1, N
+         X = B(I)
+         X = X + 128
+         H1 = MOD(H1 * 1000003 + X, 2147483647)
+         H2 = MOD(H2 * 999983 + X, 2147483629)
+   10 CONTINUE
+      H1 = H1 * 65536 * 65536 + H2
+      WRITE (ZZRTLU) H1
       END
 ";
 
@@ -1830,11 +1921,13 @@ mod tests {
   100 END
 ";
         let (t, u) = run(src, Form::Fixed);
-        assert!(t.contains("IMPLICIT DOUBLE PRECISION (A-H,O-Z)\n      INTEGER ZZRTON,ZZRTLU\n"), "{t}");
+        assert!(t.contains("IMPLICIT DOUBLE PRECISION (A-H,O-Z)\n      INTEGER*4 ZZRTON,ZZRTLU,ZZRTW(1)\n"), "{t}");
         assert!(t.contains("!$OMP THREADPRIVATE(/ZZRT/)"));
         assert!(t.contains("CALL ZZRTB('CALC','E')"));
-        assert!(t.contains("WRITE(ZZRTLU)8,'/STATE/U',1,SIZE(U),STORAGE_SIZE(U)/8,U"));
-        assert!(t.contains("WRITE(ZZRTLU)1,'N',2,1,STORAGE_SIZE(N)/8,N"));
+        assert!(t.contains("CALL ZZRTV('/STATE/U',1,SIZE(U),STORAGE_SIZE(U)/8)\n      IF(ZZRTON.EQ.2)THEN\n      WRITE(ZZRTLU)U\n"));
+        assert!(t.contains("CALL ZZRTD(TRANSFER((/U/),ZZRTW),SIZE(U)*(STORAGE_SIZE(U)/32))"));
+        assert!(t.contains("CALL ZZRTV('N',2,1,STORAGE_SIZE(N)/8)"));
+        assert!(t.contains("CALL ZZRTC(TRANSFER(N,ZZRTY),1*(STORAGE_SIZE(N)/8))"));
         assert!(t.contains("'F',1,SIZE(F(1:(1)+0))"), "assumed size slice");
         assert!(t.contains("      IF(N.LE.0)THEN"));
         assert!(t.contains("100   CONTINUE"));
@@ -1893,7 +1986,7 @@ end module m
         assert!(blk.contains("'M::TOTAL',1,1"), "{blk}");
         assert!(!blk.contains("BUF"), "unused module var not traced");
         assert!(t.contains("IF(Y>1.0_DP)THEN"));
-        assert!(t.contains("implicit none\n      INTEGER ZZRTON") || t.contains("subroutine step(x, y, p, c, f)\n      INTEGER ZZRTON"));
+        assert!(t.contains("implicit none\n      INTEGER*4 ZZRTON") || t.contains("subroutine step(x, y, p, c, f)\n      INTEGER*4 ZZRTON"));
     }
 
     #[test]
@@ -1910,10 +2003,13 @@ end module m
       END
 ";
         let (t, _) = run(src, Form::Fixed);
-        assert!(t.contains("      GOTO 99999\n      ENTRY B(X)\n      CALL ZZRTB('B','E')"), "{t}");
+        assert!(t.contains("      GOTO 99999\n      ENTRY B(X)\n      ZZRTEN=1\n      CALL ZZRTB('B','E')"), "{t}");
         assert!(t.contains("99999 CONTINUE"));
-        assert!(t.contains("'/C/OK',4,1,STORAGE_SIZE(MERGE(1,0,OK))/8"));
-        assert!(!t.contains("RETURN \n      CALL ZZRTB('A','X')\n      ENTRY"), "no dead exit after RETURN");
+        assert!(t.contains("'/C/OK',4,1,STORAGE_SIZE(MERGE(1,0,OK))/8)"));
+        assert!(!t.contains("RETURN \n      IF(ZZRTEN.EQ.0)THEN\n      CALL ZZRTB('A','X')\n      ENTRY"), "no dead exit after RETURN");
+        // exit dispatches on the entry used
+        assert!(t.contains("ELSE IF(ZZRTEN.EQ.1)THEN\n      CALL ZZRTB('B','X')"), "{t}");
+        assert!(t.contains("      ZZRTEN=0\n      CALL ZZRTB('A','E')"), "{t}");
     }
 
     #[test]
