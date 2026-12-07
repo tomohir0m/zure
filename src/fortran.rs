@@ -68,9 +68,10 @@ fn split_semis(raw: &str, form: Form, q: Option<char>, out: &mut Vec<String>) ->
         }
         Form::Free => {
             let t = raw.trim_start();
-            if q.is_none() && (t.starts_with('#') || t.starts_with('!')) {
+            // blank / comment lines may sit inside a continued string
+            if t.is_empty() || t.starts_with('!') || (q.is_none() && t.starts_with('#')) {
                 out.push(raw.to_string());
-                return None;
+                return q;
             }
             let ind = &raw[..raw.len() - t.len()];
             (String::new(), raw.to_string(), ind.to_string(), q)
@@ -2249,6 +2250,8 @@ end subroutine
         let lines = src_lines(src, Form::Free);
         assert_eq!(lines[3], "  c = 'ab; &");
         assert_eq!(&lines[4..6], ["  &cd'", "  x = 1"]);
+        let lines = src_lines("  c = 'ab; &\n\n  ! note\n  &c;d'\n", Form::Free);
+        assert_eq!(lines[3], "  &c;d'");
     }
 
     #[test]
