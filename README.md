@@ -18,7 +18,7 @@ A TUI tool that builds and runs the same Fortran program with several compilers 
 - Root-cause search (`locate`)
   1. File search: links objects built with baseline / target flags together and finds the minimal set of sources causing the drift by delta debugging (ddmin)
   2. Subroutine trace: instruments the sources automatically, records arguments, COMMON, module variables and host variables at entry and exit, and finds the first call that drifts
-- Supports fixed-form FORTRAN 77 (COMMON, INCLUDE, implicit typing, statement functions, ENTRY, labeled RETURN/END) through modern Fortran (modules, derived types, `allocatable`/`pointer`/`optional`, `contains`). `.F`/`.F90` files containing `#ifdef` are preprocessed first. `;`-separated statements and wide fixed form (`-ffixed-line-length-N`, `-132`, `-extend-source` in the build flags) are handled
+- Supports fixed-form FORTRAN 77 (COMMON, INCLUDE, implicit typing, statement functions, ENTRY, labeled RETURN/END) through modern Fortran (modules, derived types, `allocatable`/`pointer`/`optional`, `contains`). `.F`/`.F90` files containing `#ifdef` are preprocessed first. `;`-separated statements and wide fixed form (`-ffixed-line-length-N`, `-132`, `-extend-source [N]`, `-Mextend` in the build flags) are handled
 - Works with OpenMP (master thread only is recorded) and MPI (one file per rank)
 - Compiled objects are cached by content hash, and independent files are compiled in parallel
 

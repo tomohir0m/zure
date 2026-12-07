@@ -4,68 +4,81 @@
 use anyhow::Result;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// Fixed-form statement width (72, or wider with -ffixed-line-length-N / -132 / -extend-source).
-static FIXED_LEN: AtomicUsize = AtomicUsize::new(72);
-
-fn fixed_len() -> usize {
-    FIXED_LEN.load(Ordering::Relaxed)
-}
-
-/// Set the fixed-form width from compiler flags (widest wins).
-pub fn set_fixed_len(flags: &[String]) {
+/// Fixed-form statement width from compiler flags (72 unless widened; widest wins).
+pub fn fixed_width(flags: &[String]) -> usize {
     let mut w = 72usize;
-    for f in flags {
-        let v = if let Some(n) = f.strip_prefix("-ffixed-line-length-") {
+    let mut it = flags.iter().peekable();
+    while let Some(f) = it.next() {
+        let f = f.as_str();
+        let v = if let Some(n) = f.strip_prefix("-ffixed-line-length").map(|n| n.trim_start_matches(['-', '='])) {
             match n {
                 "none" | "0" => usize::MAX,
                 _ => n.parse().unwrap_or(72),
             }
-        } else if matches!(f.as_str(), "-132" | "-extend-source" | "-Mextend") {
+        } else if matches!(f, "-extend-source" | "-extend_source") {
+            // ifort/ifx: optional width as next token
+            match it.peek().and_then(|n| n.parse::<usize>().ok()) {
+                Some(n) => {
+                    it.next();
+                    n
+                }
+                None => 132,
+            }
+        } else if let Some(n) = f.strip_prefix("-extend-source=").or_else(|| f.strip_prefix("-extend_source=")) {
+            n.parse().unwrap_or(132)
+        } else if matches!(f, "-132" | "-Mextend") {
             132
         } else {
             72
         };
         w = w.max(v);
     }
-    FIXED_LEN.store(w, Ordering::Relaxed);
+    w
 }
 
 /// Source lines with `;`-separated statements split onto their own lines.
 pub fn src_lines(text: &str, form: Form) -> Vec<String> {
     let mut out = Vec::new();
+    let mut q = None;
     for raw in text.lines() {
-        split_semis(raw, form, &mut out);
+        q = split_semis(raw, form, q, &mut out);
     }
     out
 }
 
-fn split_semis(raw: &str, form: Form, out: &mut Vec<String>) {
+/// Split one line at top-level `;`. `q` is the open quote carried from the previous line;
+/// returns the quote still open at the end of this line.
+fn split_semis(raw: &str, form: Form, q: Option<char>, out: &mut Vec<String>) -> Option<char> {
     let chars: Vec<char> = raw.chars().collect();
-    let (prefix, body, indent): (String, String, String) = match form {
-        Form::Fixed => {
+    let (prefix, body, indent, q): (String, String, String, Option<char>) = match form {
+        Form::Fixed(w) => {
             let c0 = chars.first().copied().unwrap_or(' ');
-            if matches!(c0, 'C' | 'c' | '*' | '!' | 'D' | 'd' | '#') || chars.iter().take(6).any(|&c| c == '\t') || chars.len() <= 6 {
+            if matches!(c0, 'C' | 'c' | '*' | '!' | 'D' | 'd' | '#') || raw.trim().is_empty() {
                 out.push(raw.to_string());
-                return;
+                return q;
             }
-            let end = chars.len().min(fixed_len());
-            (chars[..6].iter().collect(), chars[6..end].iter().collect(), "      ".into())
+            if chars.iter().take(6).any(|&c| c == '\t') || chars.len() <= 6 {
+                out.push(raw.to_string());
+                return None;
+            }
+            let cont = chars[5] != ' ' && chars[5] != '0';
+            let end = chars.len().min(w);
+            (chars[..6].iter().collect(), chars[6..end].iter().collect(), "      ".into(), if cont { q } else { None })
         }
         Form::Free => {
             let t = raw.trim_start();
-            if t.starts_with('#') || t.starts_with('!') {
+            if q.is_none() && (t.starts_with('#') || t.starts_with('!')) {
                 out.push(raw.to_string());
-                return;
+                return None;
             }
             let ind = &raw[..raw.len() - t.len()];
-            (String::new(), raw.to_string(), ind.to_string())
+            (String::new(), raw.to_string(), ind.to_string(), q)
         }
     };
-    let code_end = comment_pos(&body, None);
+    let code_end = comment_pos(&body, q);
     let mut cuts = Vec::new();
-    let mut q: Option<char> = None;
+    let mut q = q;
     for (i, c) in body[..code_end].char_indices() {
         match q {
             Some(qq) if c == qq => q = None,
@@ -75,9 +88,13 @@ fn split_semis(raw: &str, form: Form, out: &mut Vec<String>) {
             None => {}
         }
     }
+    let carry = match form {
+        Form::Fixed(_) => q,
+        Form::Free => q.filter(|_| body[..code_end].trim_end().ends_with('&')),
+    };
     if cuts.is_empty() {
         out.push(raw.to_string());
-        return;
+        return carry;
     }
     let mut segs = Vec::new();
     let mut st = 0;
@@ -95,19 +112,20 @@ fn split_semis(raw: &str, form: Form, out: &mut Vec<String>) {
             out.push(format!("{indent}{}", seg.trim()));
         }
     }
+    carry
 }
 
-
+/// Source form; fixed form carries its statement width.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Form {
-    Fixed,
+    Fixed(usize),
     Free,
 }
 
-pub fn form_of(p: &Path) -> Form {
+pub fn form_of(p: &Path, width: usize) -> Form {
     let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     match ext.as_str() {
-        "f" | "for" | "ftn" | "f77" | "fpp" => Form::Fixed,
+        "f" | "for" | "ftn" | "f77" | "fpp" => Form::Fixed(width),
         _ => Form::Free,
     }
 }
@@ -183,7 +201,7 @@ pub fn statements(lines: &[String], form: Form) -> Vec<Stmt> {
     };
     for (i, raw) in lines.iter().enumerate() {
         match form {
-            Form::Fixed => {
+            Form::Fixed(width) => {
                 if raw.trim().is_empty() {
                     continue;
                 }
@@ -204,7 +222,7 @@ pub fn statements(lines: &[String], form: Form) -> Vec<Stmt> {
                             (label, false, rest.iter().collect())
                         }
                     } else {
-                        let line: Vec<char> = chars.into_iter().take(fixed_len()).collect();
+                        let line: Vec<char> = chars.into_iter().take(width).collect();
                         let label: String = line.iter().take(5).collect();
                         let c6 = line.get(5).copied().unwrap_or(' ');
                         let body: String = line.iter().skip(6).collect();
@@ -1013,7 +1031,7 @@ fn apply_spec(u: &mut Unit, ns: &str, ctx: &Ctx) -> bool {
                 let text = String::from_utf8_lossy(&text);
                 let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
                 let form = match ext.as_str() {
-                    "f" | "for" | "f77" | "ftn" => Form::Fixed,
+                    "f" | "for" | "f77" | "ftn" => Form::Fixed(width_of(ctx.form)),
                     "f90" | "f95" | "f03" | "f08" => Form::Free,
                     _ => ctx.form,
                 };
@@ -1217,21 +1235,24 @@ pub struct Globals {
     params: HashMap<String, i64>,
 }
 
-fn read_lines(p: &Path) -> Vec<String> {
-    let raw = std::fs::read(p).unwrap_or_default();
-    src_lines(&String::from_utf8_lossy(&raw), form_of(p))
+fn width_of(f: Form) -> usize {
+    match f {
+        Form::Fixed(w) => w,
+        Form::Free => 72,
+    }
 }
 
-pub fn scan_globals(files: &[PathBuf], incdirs: &[PathBuf]) -> Globals {
+fn read_lines(p: &Path, form: Form) -> Vec<String> {
+    let raw = std::fs::read(p).unwrap_or_default();
+    src_lines(&String::from_utf8_lossy(&raw), form)
+}
+
+pub fn scan_globals(files: &[PathBuf], incdirs: &[PathBuf], width: usize) -> Globals {
     let mut g = Globals::default();
     for f in files {
-        let ctx = Ctx {
-            dir: f.parent().map(Path::to_path_buf).unwrap_or_default(),
-            incdirs,
-            form: form_of(f),
-            depth: 0,
-        };
-        let a = analyze(&read_lines(f), form_of(f), &ctx);
+        let form = form_of(f, width);
+        let ctx = Ctx { dir: f.parent().map(Path::to_path_buf).unwrap_or_default(), incdirs, form, depth: 0 };
+        let a = analyze(&read_lines(f, form), form, &ctx);
         g.types.extend(a.types);
         for u in a.units {
             if u.kind != Kind::Module {
@@ -1514,7 +1535,7 @@ fn traced(u: &Unit, args: &[String], res: &str, all: &HashMap<usize, &Unit>, g: 
 pub fn emit(form: Form, label: Option<&str>, text: &str) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
     match form {
-        Form::Fixed => {
+        Form::Fixed(_) => {
             let mut out = Vec::new();
             for (k, ch) in chars.chunks(66).enumerate() {
                 let s: String = ch.iter().collect();
@@ -1585,22 +1606,33 @@ fn digest(form: Form, t: &TVar) -> Vec<String> {
         format!("CALL {rt}(TRANSFER({src},{mold}),INT({cnt}*(STORAGE_SIZE({e})/{unit}),ZZRTK){k},{mode}_ZZRTK)")
     };
     let rank = t.dims.as_deref().map(|d| split_top(d, b',').len()).unwrap_or(0);
-    let named = t.array && rank > 0 && e.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_');
+    let named = t.array && (1..=9).contains(&rank) && e.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_');
     if !named {
         // array constructor: contiguous copy (TRANSFER on strided sections is unreliable)
         let (src, n) = if t.array { (format!("(/{e}/)"), format!("SIZE({e})")) } else { (e.clone(), "1".into()) };
         return emit(form, None, &call(&src, &n, 3));
     }
-    let (lo, hi) = (format!("LBOUND({e},{rank})"), format!("UBOUND({e},{rank})"));
-    let (head, sec) = if rank == 1 {
-        (format!("DO ZZRTI={lo},{hi},65536"), format!("{e}(ZZRTI:MIN(ZZRTI+65535,{hi}))"))
-    } else {
-        (format!("DO ZZRTI={lo},{hi}"), format!("{e}({}ZZRTI)", ":,".repeat(rank - 1)))
-    };
+    // nested blocks over every dimension; each chunk <= 65536 elements, copied via (/ /)
+    // so strided assumed-shape actuals stay safe
     let mut v = emit(form, None, &format!("CALL {rt}({mold},0_ZZRTK{},1_ZZRTK)", if real { ",1_ZZRTK" } else { "" }));
-    v.extend(emit(form, None, &head));
-    v.extend(emit(form, None, &call(&sec, &format!("SIZE({sec})"), 0)));
-    v.extend(emit(form, None, "ENDDO"));
+    for d in 1..=rank {
+        let step = if d == 1 {
+            "65536".to_string()
+        } else {
+            let prod: Vec<String> = (1..d).map(|k| format!("DBLE(SIZE({e},{k}))")).collect();
+            format!("MAX(1,INT(65536D0/MAX(1D0,{})))", prod.join("*"))
+        };
+        v.extend(emit(form, None, &format!("ZZRS{d}={step}")));
+    }
+    for d in (1..=rank).rev() {
+        v.extend(emit(form, None, &format!("DO ZZRT{d}=LBOUND({e},{d}),UBOUND({e},{d}),ZZRS{d}")));
+    }
+    let idx: Vec<String> = (1..=rank).map(|d| format!("ZZRT{d}:MIN(ZZRT{d}+ZZRS{d}-1,UBOUND({e},{d}))")).collect();
+    let sec = format!("{e}({})", idx.join(","));
+    v.extend(emit(form, None, &call(&format!("(/{sec}/)"), &format!("SIZE({sec})"), 0)));
+    for _ in 0..rank {
+        v.extend(emit(form, None, "ENDDO"));
+    }
     v.extend(emit(form, None, &format!("CALL {rt}({mold},0_ZZRTK{},2_ZZRTK)", if real { ",1_ZZRTK" } else { "" })));
     v
 }
@@ -1611,7 +1643,9 @@ fn rt_decls(form: Form, entries: bool) -> Vec<String> {
     v.extend(emit(form, None, "COMMON /ZZRT/ ZZRTON,ZZRTLU,ZZRTW,ZZRTY"));
     v.push("!$OMP THREADPRIVATE(/ZZRT/)".into());
     v.extend(emit(form, None, "EXTERNAL ZZRTB,ZZRTV,ZZRTD,ZZRTC"));
-    v.extend(emit(form, None, "INTEGER ZZRTK,ZZRTI"));
+    v.extend(emit(form, None, "INTEGER ZZRTK"));
+    v.extend(emit(form, None, "INTEGER ZZRT1,ZZRT2,ZZRT3,ZZRT4,ZZRT5,ZZRT6,ZZRT7,ZZRT8,ZZRT9"));
+    v.extend(emit(form, None, "INTEGER ZZRS1,ZZRS2,ZZRS3,ZZRS4,ZZRS5,ZZRS6,ZZRS7,ZZRS8,ZZRS9"));
     v.extend(emit(form, None, "PARAMETER (ZZRTK=KIND(ZZRTON))"));
     if entries {
         v.extend(emit(form, None, "INTEGER ZZRTEN"));
@@ -1621,7 +1655,7 @@ fn rt_decls(form: Form, entries: bool) -> Vec<String> {
 
 fn strip_label(form: Form, line: &str) -> String {
     match form {
-        Form::Fixed => {
+        Form::Fixed(_) => {
             let c: Vec<char> = line.chars().collect();
             if c.len() <= 5 {
                 return String::new();
@@ -1931,8 +1965,9 @@ pub const RUNTIME: &str = "\
       COMMON /ZZRT/ ZZRTON, ZZRTLU, ZZRTW, ZZRTY
 !$OMP THREADPRIVATE(/ZZRT/)
       INTEGER*8 H1, H2, X
-      INTEGER*4 MN
-      INTEGER I, J, Z, KK
+      INTEGER*4 MN, ONE
+      INTEGER*1 E1(4)
+      INTEGER I, J, Z, KK, HI
       SAVE H1, H2
       IF (M .EQ. 1 .OR. M .EQ. 3) THEN
          H1 = 1
@@ -1940,13 +1975,18 @@ pub const RUNTIME: &str = "\
       ENDIF
       MN = -2147483647 - 1
       KK = MAX(K, 1)
+!     sign word: last of the group on little-endian, first on big-endian
+      ONE = 1
+      E1 = TRANSFER(ONE, E1)
+      HI = KK - 1
+      IF (E1(1) .NE. 1) HI = 0
       DO 20 I = 1, N - KK + 1, KK
          Z = 0
          DO 10 J = I, I + KK - 1
             IF (W(J) .NE. 0) Z = Z + 1
    10    CONTINUE
-!        -0.0: only the sign word set
-         IF (Z .EQ. 1 .AND. (W(I) .EQ. MN .OR. W(I+KK-1) .EQ. MN)) Z = 0
+!        -0.0: only the sign bit set
+         IF (Z .EQ. 1 .AND. W(I+HI) .EQ. MN) Z = 0
          DO 15 J = I, I + KK - 1
             X = W(J)
             IF (Z .EQ. 0) X = 0
@@ -1991,12 +2031,13 @@ pub const RUNTIME: &str = "\
 
 /// Order sources so that modules are compiled before their users.
 /// Returns the ordered files and, per file, indices of files it depends on.
-pub fn module_order(files: &[PathBuf]) -> (Vec<PathBuf>, Vec<Vec<usize>>) {
+pub fn module_order(files: &[PathBuf], width: usize) -> (Vec<PathBuf>, Vec<Vec<usize>>) {
     let mut defs: HashMap<String, usize> = HashMap::new();
     let mut uses: Vec<Vec<String>> = Vec::new();
     for (i, f) in files.iter().enumerate() {
         let mut u = Vec::new();
-        for st in statements(&read_lines(f), form_of(f)) {
+        let form = form_of(f, width);
+        for st in statements(&read_lines(f, form), form) {
             let ns = st.ns.as_str();
             if let Some(r) = ns.strip_prefix("MODULE") {
                 if !r.starts_with("PROCEDURE") && !r.starts_with("SUBROUTINE") && !r.starts_with("FUNCTION") && !has_top_eq(ns) {
@@ -2071,15 +2112,16 @@ mod tests {
       T = T + 1.0D0
   100 END
 ";
-        let (t, u) = run(src, Form::Fixed);
+        let (t, u) = run(src, Form::Fixed(72));
         assert!(t.contains("IMPLICIT DOUBLE PRECISION (A-H,O-Z)\n      INTEGER*4 ZZRTON,ZZRTLU,ZZRTW(1)\n"), "{t}");
         assert!(t.contains("!$OMP THREADPRIVATE(/ZZRT/)"));
         assert!(t.contains("CALL ZZRTB('CALC','E')"));
         assert!(t.contains("CALL ZZRTV('/STATE/U',1_ZZRTK,INT(SIZE(U),ZZRTK),INT(STORAGE_SIZE(U)/8,ZZRTK))\n      IF(ZZRTON.EQ.2)THEN\n      WRITE(ZZRTLU)U\n"));
         // named arrays hashed in slabs
         assert!(t.contains("CALL ZZRTD(ZZRTW,0_ZZRTK,1_ZZRTK,1_ZZRTK)"), "{t}");
-        assert!(t.contains("DO ZZRTI=LBOUND(U,1),UBOUND(U,1),65536"), "{t}");
-        assert!(t.contains("CALL ZZRTD(TRANSFER(U(ZZRTI:MIN(ZZRTI+65535,UBOUND(U,1))),ZZRTW),"), "{t}");
+        assert!(t.contains("ZZRS1=65536
+      DO ZZRT1=LBOUND(U,1),UBOUND(U,1),ZZRS1"), "{t}");
+        assert!(t.contains("CALL ZZRTD(TRANSFER((/U(ZZRT1:MIN(ZZRT1+ZZRS1-1,UBOUND(U,1)))/),ZZRTW),"), "{t}");
         assert!(t.contains("CALL ZZRTV('N',2_ZZRTK,INT(1,ZZRTK),INT(STORAGE_SIZE(N)/8,ZZRTK))"));
         assert!(t.contains("CALL ZZRTC(TRANSFER(N,ZZRTY),INT(1*(STORAGE_SIZE(N)/8),ZZRTK),3_ZZRTK)"), "{t}");
         assert!(t.contains("'F',1_ZZRTK,INT(SIZE(F(1:(1)+0))"), "assumed size slice");
@@ -2153,7 +2195,7 @@ end module m
       X = X * 2
       END
 ";
-        let (t, _) = run(src, Form::Fixed);
+        let (t, _) = run(src, Form::Fixed(72));
         assert!(t.contains("      GOTO 99999\n      ENTRY B(X)\n      ZZRTEN=1\n      CALL ZZRTB('B','E')"), "{t}");
         assert!(t.contains("99999 CONTINUE"));
         assert!(t.contains("'/C/OK',4_ZZRTK,INT(1,ZZRTK),INT(STORAGE_SIZE(MERGE(1,0,OK))/8,ZZRTK))"));
@@ -2196,6 +2238,17 @@ end subroutine
   y = 1
 "), "{t}");
         assert!(t.contains("x = 2 ! a; b"));
+        // ';' inside a string continued over lines
+        let src = "subroutine s(x)
+  character(20) :: c
+  real :: x
+  c = 'ab; &
+  &cd'; x = 1
+end subroutine
+";
+        let lines = src_lines(src, Form::Free);
+        assert_eq!(lines[3], "  c = 'ab; &");
+        assert_eq!(&lines[4..6], ["  &cd'", "  x = 1"]);
     }
 
     #[test]
@@ -2212,15 +2265,19 @@ end subroutine
 ";
         let g = Globals::default();
         let o = Opts { assumed_size: 1, runtime: false };
-        let r = instrument(src, Form::Fixed, "a", &dir, &[], &g, &|_| true, &o).unwrap();
+        let r = instrument(src, Form::Fixed(72), "a", &dir, &[], &g, &|_| true, &o).unwrap();
         assert!(r.text.contains("INCLUDE 'imp.inc'
       INTEGER*4 ZZRTON"), "{}", r.text);
         let long = format!("      X = 1.0{}+ Y", " ".repeat(70));
-        set_fixed_len(&["-ffixed-line-length-132".into()]);
-        let wide = statements(&[long.clone()], Form::Fixed)[0].ns.clone();
-        set_fixed_len(&[]);
+        let w = |f: &[&str]| fixed_width(&f.iter().map(|x| x.to_string()).collect::<Vec<_>>());
+        assert_eq!(w(&["-ffixed-line-length-132"]), 132);
+        assert_eq!(w(&["-ffixed-line-length=none"]), usize::MAX);
+        assert_eq!(w(&["-extend-source", "80", "-O2"]), 80);
+        assert_eq!(w(&["-extend_source"]), 132);
+        assert_eq!(w(&["-O2"]), 72);
+        let wide = statements(&[long.clone()], Form::Fixed(132))[0].ns.clone();
         assert!(wide.ends_with("+Y"), "{wide}");
-        assert!(!statements(&[long], Form::Fixed)[0].ns.contains('Y'));
+        assert!(!statements(&[long], Form::Fixed(72))[0].ns.contains('Y'));
     }
 
     #[test]

@@ -18,7 +18,7 @@
 - 原因特定（`locate`）
   1. ファイル探索：基準／対象フラグのオブジェクトを混ぜてリンクし、デルタデバッグ（ddmin）でズレを生むソースの最小集合を求めます
   2. サブルーチン追跡：ソースを自動計装し、引数・COMMON・モジュール変数・ホスト変数を入口・出口で記録し、最初にズレた呼び出しを特定します
-- 固定形式 FORTRAN 77（COMMON、INCLUDE、暗黙の型、文関数、ENTRY、ラベル付き RETURN/END）から現代の Fortran（モジュール、派生型、`allocatable`/`pointer`/`optional`、`contains`）まで対応しています。`#ifdef` を含む `.F`/`.F90` は先に前処理します。`;` で区切った複文や、ビルドフラグで指定した広い固定形式（`-ffixed-line-length-N`・`-132`・`-extend-source`）も扱えます
+- 固定形式 FORTRAN 77（COMMON、INCLUDE、暗黙の型、文関数、ENTRY、ラベル付き RETURN/END）から現代の Fortran（モジュール、派生型、`allocatable`/`pointer`/`optional`、`contains`）まで対応しています。`#ifdef` を含む `.F`/`.F90` は先に前処理します。`;` で区切った複文や、ビルドフラグで指定した広い固定形式（`-ffixed-line-length-N`・`-132`・`-extend-source [N]`・`-Mextend`）も扱えます
 - OpenMP（マスタースレッドのみ記録）、MPI（ランクごとに別ファイル）でも動作します
 - コンパイル結果は内容ハッシュでキャッシュし、依存のないファイルは並列にコンパイルします
 

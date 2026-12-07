@@ -83,13 +83,14 @@ struct Cx<'a> {
     deps: Vec<Vec<usize>>,
     incs: Vec<PathBuf>,
     jobs: usize,
+    width: usize,
 }
 
 impl<'a> Cx<'a> {
     fn new(cfg: &'a Config) -> Result<Self> {
         let all: Vec<String> = cfg.builds.iter().flat_map(|b| b.flags.iter().cloned()).collect();
-        fortran::set_fixed_len(&all);
-        let (files, deps) = fortran::module_order(&cfg.sources()?);
+        let width = fortran::fixed_width(&all);
+        let (files, deps) = fortran::module_order(&cfg.sources()?, width);
         let mut incs = cfg.include_dirs();
         for s in &files {
             if let Some(p) = s.parent() {
@@ -103,7 +104,7 @@ impl<'a> Cx<'a> {
             .jobs
             .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2))
             .max(1);
-        Ok(Cx { cfg, files, deps, incs, jobs })
+        Ok(Cx { cfg, files, deps, incs, jobs, width })
     }
 
     fn external(&self) -> bool {
@@ -341,7 +342,7 @@ fn traced_exe(
             let opts = Opts { assumed_size: cfg.locate.assumed_size, runtime: first };
             first = false;
             let dirp = p.parent().unwrap_or(Path::new("."));
-            let r = fortran::instrument(&src, fortran::form_of(p), &rel(cfg, p), dirp, &cx.incs, globals, &filt, &opts)?;
+            let r = fortran::instrument(&src, fortran::form_of(p, cx.width), &rel(cfg, p), dirp, &cx.incs, globals, &filt, &opts)?;
             units.extend(r.units);
             text = Some(Arc::new(r.text));
         }
@@ -519,7 +520,7 @@ pub fn locate(cfg: &Config, target: &str, sink: &Sink) -> Result<LocateReport> {
 
     // ---- stage 2: subroutine trace
     log("stage 2: subroutine trace".into());
-    let globals = fortran::scan_globals(&cx.files, &cx.incs);
+    let globals = fortran::scan_globals(&cx.files, &cx.incs, cx.width);
     let culprit: Vec<bool> = cx.files.iter().map(|s| rep.files.contains(&rel(cfg, s))).collect();
     let mixed = same && !cx.external() && !rep.files.is_empty();
     let run_stage = |instr: &[bool], tag: &str| -> Result<(TraceResult, RunData, usize)> {

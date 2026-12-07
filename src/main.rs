@@ -44,7 +44,12 @@ enum Cmd {
     /// Write a starter zure.toml
     Init,
     /// Print the instrumented source of a file (debug)
-    Instrument { file: PathBuf },
+    Instrument {
+        file: PathBuf,
+        /// Fixed-form width (default: from zure.toml build flags, else 72)
+        #[arg(long)]
+        width: Option<usize>,
+    },
 }
 
 fn stderr_sink(quiet: bool) -> Sink {
@@ -66,12 +71,17 @@ fn real_main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd.unwrap_or(Cmd::Tui) {
         Cmd::Init => init(&cli.config),
-        Cmd::Instrument { file } => {
+        Cmd::Instrument { file, width } => {
+            let width = width.unwrap_or_else(|| {
+                Config::load(&cli.config)
+                    .map(|c| fortran::fixed_width(&c.builds.iter().flat_map(|b| b.flags.clone()).collect::<Vec<_>>()))
+                    .unwrap_or(72)
+            });
             let text = String::from_utf8_lossy(&std::fs::read(&file)?).into_owned();
-            let g = fortran::scan_globals(std::slice::from_ref(&file), &[]);
+            let g = fortran::scan_globals(std::slice::from_ref(&file), &[], width);
             let dir = file.parent().map(|p| p.to_path_buf()).unwrap_or_default();
             let o = fortran::Opts { assumed_size: 1, runtime: true };
-            let r = fortran::instrument(&text, fortran::form_of(&file), &file.to_string_lossy(), &dir, &[], &g, &|_| true, &o)?;
+            let r = fortran::instrument(&text, fortran::form_of(&file, width), &file.to_string_lossy(), &dir, &[], &g, &|_| true, &o)?;
             print!("{}", r.text);
             Ok(())
         }
