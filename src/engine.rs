@@ -1,9 +1,9 @@
 //! Orchestration: build matrix, noise floor, locate.
 
-use crate::build::{self, compile_all, exe_name, link, Unit};
+use crate::build::{self, compile_all, exe_name, link, strip_std, Src, Toolchain};
 use crate::compare::{diff, noise_floor, Diff, RunData, Tol, Verdict};
-use crate::config::{slug, Config};
-use crate::fortran::{self, UnitInfo};
+use crate::config::{slug, Build, Config};
+use crate::fortran::{self, Globals, Opts, UnitInfo};
 use crate::trace::{self, TraceResult};
 use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
@@ -76,52 +76,111 @@ fn rel(cfg: &Config, p: &Path) -> String {
     p.strip_prefix(&cfg.root).unwrap_or(p).to_string_lossy().replace('\\', "/")
 }
 
-fn incs(cfg: &Config, srcs: &[PathBuf]) -> Vec<PathBuf> {
-    let mut v = cfg.include_dirs();
-    for s in srcs {
-        if let Some(p) = s.parent() {
-            if !v.iter().any(|x| x == p) {
-                v.push(p.to_path_buf());
+/// Project-wide build context.
+struct Cx<'a> {
+    cfg: &'a Config,
+    files: Vec<PathBuf>,
+    deps: Vec<Vec<usize>>,
+    incs: Vec<PathBuf>,
+    jobs: usize,
+}
+
+impl<'a> Cx<'a> {
+    fn new(cfg: &'a Config) -> Result<Self> {
+        let (files, deps) = fortran::module_order(&cfg.sources()?);
+        let mut incs = cfg.include_dirs();
+        for s in &files {
+            if let Some(p) = s.parent() {
+                if !incs.iter().any(|x| x == p) {
+                    incs.push(p.to_path_buf());
+                }
             }
         }
+        let jobs = cfg
+            .project
+            .jobs
+            .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2))
+            .max(1);
+        Ok(Cx { cfg, files, deps, incs, jobs })
     }
-    v
+
+    fn external(&self) -> bool {
+        self.cfg.project.build.is_some()
+    }
+
+    fn tc(&self, b: &Build) -> Toolchain {
+        Toolchain { cmd: self.cfg.compiler_cmd(&b.compiler), mod_flag: self.cfg.mod_flag(&b.compiler) }
+    }
+
+    fn cache(&self) -> PathBuf {
+        self.cfg.work_dir().join("cache")
+    }
+
+    /// Compile every file (optionally replaced text, per-file flags) and link.
+    fn link_exe(&self, b: &Build, srcs: Vec<Src>, lflags: &[String], dir: &Path, jobs: usize) -> Result<PathBuf> {
+        let tc = self.tc(b);
+        let objs = compile_all(&tc, &srcs, &self.deps, &self.cache(), &self.incs, jobs)?;
+        let exe = dir.join(exe_name());
+        link(&tc.cmd, lflags, &objs, &self.cfg.project.link_flags, &exe)?;
+        Ok(exe)
+    }
+
+    fn exe(&self, i: usize, dir: &Path, jobs: usize) -> Result<PathBuf> {
+        let b = &self.cfg.builds[i];
+        if self.external() {
+            return build::external_build(self.cfg, b, &b.flags, dir, &[]);
+        }
+        let srcs = self.files.iter().map(|p| Src { path: p.clone(), text: None, flags: b.flags.clone() }).collect();
+        self.link_exe(b, srcs, &b.flags, dir, jobs)
+    }
 }
 
-fn build_exe(cfg: &Config, i: usize, srcs: &[PathBuf], dir: &Path) -> Result<PathBuf> {
-    let b = &cfg.builds[i];
-    let cmd = cfg.compiler_cmd(&b.compiler);
-    let units: Vec<Unit> = srcs.iter().map(|s| Unit { src: s, flags: &b.flags }).collect();
-    let objs = compile_all(&cmd, &units, &dir.join("obj"), &incs(cfg, srcs))?;
-    let exe = dir.join(exe_name());
-    link(&cmd, &b.flags, &objs, &cfg.project.link_flags, &exe)?;
-    Ok(exe)
+struct Reference {
+    data: RunData,
+    floor: Vec<f64>,
+    warn: Vec<String>,
 }
 
-fn jobs(cfg: &Config) -> usize {
-    cfg.project
-        .jobs
-        .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2))
-        .max(1)
+fn reference(cfg: &Config, exe: &Path, dir: &Path, first: RunData, others: Vec<RunData>, sink: &Sink) -> Reference {
+    let bi = cfg.baseline();
+    let mut extra = others;
+    for r in 1..cfg.noise.runs.max(1) {
+        sink(Ev::Status(cfg.label(bi), format!("noise run {}", r + 1)));
+        match build::run(cfg, exe, &dir.join(format!("run{r}")), &cfg.builds[bi].env) {
+            Ok(d) => extra.push(d),
+            Err(e) => sink(Ev::Log(format!("noise run failed: {e:#}"))),
+        }
+    }
+    let refs: Vec<&RunData> = extra.iter().collect();
+    let (floor, warn) = noise_floor(&first, &refs);
+    for w in &warn {
+        sink(Ev::Log(format!("noise source not comparable: {w}")));
+    }
+    Reference { data: first, floor, warn }
+}
+
+fn judge(cfg: &Config, r: &Reference, d: &RunData) -> Diff {
+    diff(&r.data, d, &Tol::from_cfg(&cfg.compare), Some(&r.floor), cfg.noise.factor)
 }
 
 pub fn run_all(cfg: &Config, sink: &Sink) -> Result<Results> {
-    let srcs = fortran::module_order(&cfg.sources()?);
+    let cx = Cx::new(cfg)?;
     let n = cfg.builds.len();
     let bi = cfg.baseline();
     let work = cfg.work_dir();
-    let tol = Tol::from_cfg(&cfg.compare);
-    sink(Ev::Log(format!("{} sources, {} builds", srcs.len(), n)));
+    sink(Ev::Log(format!("{} sources, {} builds", cx.files.len(), n)));
 
     struct Out {
         exe: PathBuf,
         data: RunData,
         secs: f64,
     }
+    let outer = cx.jobs.min(n).max(1);
+    let inner = (cx.jobs / outer).max(1);
     let slots: Vec<Mutex<Option<Result<Out>>>> = (0..n).map(|_| Mutex::new(None)).collect();
     let next = AtomicUsize::new(0);
     std::thread::scope(|s| {
-        for _ in 0..jobs(cfg).min(n) {
+        for _ in 0..outer {
             s.spawn(|| loop {
                 let i = next.fetch_add(1, Ordering::SeqCst);
                 if i >= n {
@@ -131,7 +190,7 @@ pub fn run_all(cfg: &Config, sink: &Sink) -> Result<Results> {
                 let dir = work.join("build").join(slug(&label));
                 sink(Ev::Status(label.clone(), "building".into()));
                 let r = (|| -> Result<Out> {
-                    let exe = build_exe(cfg, i, &srcs, &dir)?;
+                    let exe = cx.exe(i, &dir, inner)?;
                     sink(Ev::Status(label.clone(), "running".into()));
                     let t0 = Instant::now();
                     let data = build::run(cfg, &exe, &dir.join("run0"), &cfg.builds[i].env)?;
@@ -154,62 +213,36 @@ pub fn run_all(cfg: &Config, sink: &Sink) -> Result<Results> {
         Ok(o) => o,
         Err(e) => bail!("baseline {} failed: {e:#}", cfg.label(bi)),
     };
-
-    // noise floor
-    let mut extra: Vec<RunData> = Vec::new();
-    for r in 1..cfg.noise.runs.max(1) {
-        sink(Ev::Status(cfg.label(bi), format!("noise run {}", r + 1)));
-        let dir = work.join("build").join(slug(&cfg.label(bi))).join(format!("run{r}"));
-        match build::run(cfg, &base.exe, &dir, &cfg.builds[bi].env) {
-            Ok(d) => extra.push(d),
-            Err(e) => sink(Ev::Log(format!("noise run failed: {e:#}"))),
-        }
-    }
-    let mut refs: Vec<&RunData> = extra.iter().collect();
-    for nb in &cfg.noise.builds {
-        if let Some(j) = cfg.index_of(nb) {
-            if let Ok(o) = &outs[j] {
-                refs.push(&o.data);
-            }
-        }
-    }
-    let (floor, warn) = noise_floor(&base.data, &refs);
-    for w in &warn {
-        sink(Ev::Log(format!("noise source not comparable: {w}")));
-    }
-    let noise_max = floor.iter().cloned().fold(0.0, f64::max);
+    let others: Vec<RunData> = cfg
+        .noise
+        .builds
+        .iter()
+        .filter_map(|nb| cfg.index_of(nb))
+        .filter_map(|j| outs[j].as_ref().ok().map(|o| o.data.clone()))
+        .collect();
+    let bdir = work.join("build").join(slug(&cfg.label(bi)));
+    let r = reference(cfg, &base.exe, &bdir, base.data.clone(), others, sink);
+    let noise_max = r.floor.iter().cloned().fold(0.0, f64::max);
     sink(Ev::Noise(noise_max));
     sink(Ev::Status(cfg.label(bi), "done".into()));
 
     let mut results = Results {
         project: cfg.name(),
         baseline: cfg.label(bi),
-        tol: Some(tol.clone()),
+        tol: Some(Tol::from_cfg(&cfg.compare)),
         noise_runs: cfg.noise.runs,
         noise_max,
-        noise_warn: warn,
+        noise_warn: r.warn.clone(),
         builds: vec![],
         locates: load_results(cfg).map(|r| r.locates).unwrap_or_default(),
     };
     for (i, o) in outs.iter().enumerate() {
         let label = cfg.label(i);
         let br = match o {
-            Err(e) => BuildResult {
-                label,
-                verdict: Verdict::Failed,
-                diff: None,
-                error: Some(format!("{e:#}")),
-                seconds: 0.0,
-            },
-            Ok(o) if i == bi => BuildResult {
-                label,
-                verdict: Verdict::Baseline,
-                diff: None,
-                error: None,
-                seconds: o.secs,
-            },
+            Err(e) => BuildResult { label, verdict: Verdict::Failed, diff: None, error: Some(format!("{e:#}")), seconds: 0.0 },
+            Ok(o) if i == bi => BuildResult { label, verdict: Verdict::Baseline, diff: None, error: None, seconds: o.secs },
             Ok(o) => {
-                let d = diff(&base.data, &o.data, &tol, Some(&floor), cfg.noise.factor);
+                let d = judge(cfg, &r, &o.data);
                 BuildResult { label, verdict: d.verdict(), diff: Some(d), error: None, seconds: o.secs }
             }
         };
@@ -236,7 +269,146 @@ fn wild(p: &str, s: &str) -> bool {
     m(&p, &s)
 }
 
+/// Delta debugging: minimal subset for which `test` holds (test(all) must hold).
+fn ddmin(items: Vec<usize>, test: &mut dyn FnMut(&[usize]) -> Result<bool>) -> Result<Vec<usize>> {
+    let mut c = items;
+    let mut n = 2usize;
+    while c.len() >= 2 {
+        let size = c.len().div_ceil(n);
+        let parts: Vec<Vec<usize>> = c.chunks(size).map(|p| p.to_vec()).collect();
+        let mut reduced = false;
+        for p in &parts {
+            if test(p)? {
+                c = p.clone();
+                n = 2;
+                reduced = true;
+                break;
+            }
+        }
+        if !reduced && parts.len() > 2 {
+            for p in &parts {
+                let comp: Vec<usize> = c.iter().copied().filter(|x| !p.contains(x)).collect();
+                if test(&comp)? {
+                    c = comp;
+                    n = (n - 1).max(2);
+                    reduced = true;
+                    break;
+                }
+            }
+        }
+        if !reduced {
+            if n >= c.len() {
+                break;
+            }
+            n = (n * 2).min(c.len());
+        }
+    }
+    Ok(c)
+}
+
+struct Traced {
+    exe: PathBuf,
+    units: Vec<UnitInfo>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn traced_exe(
+    cx: &Cx,
+    globals: &Globals,
+    b: &Build,
+    instrument: &[bool],
+    file_flags: &[Vec<String>],
+    lflags: &[String],
+    dir: &Path,
+) -> Result<Traced> {
+    let cfg = cx.cfg;
+    let filt = |name: &str| cfg.locate.units.is_empty() || cfg.locate.units.iter().any(|p| wild(p, name));
+    let tc = cx.tc(b);
+    let mut units = Vec::new();
+    let mut srcs = Vec::new();
+    let mut first = true;
+    for (i, p) in cx.files.iter().enumerate() {
+        let mut text = None;
+        if instrument[i] {
+            let raw = String::from_utf8_lossy(&std::fs::read(p)?).into_owned();
+            let src = if build::has_directives(&raw) {
+                build::preprocess(&tc.cmd, &cfg.preprocess_args(&b.compiler), &b.flags, &cx.incs, p)?
+            } else {
+                raw
+            };
+            let opts = Opts { assumed_size: cfg.locate.assumed_size, runtime: first };
+            first = false;
+            let dirp = p.parent().unwrap_or(Path::new("."));
+            let r = fortran::instrument(&src, fortran::form_of(p), &rel(cfg, p), dirp, &cx.incs, globals, &filt, &opts)?;
+            units.extend(r.units);
+            text = Some(Arc::new(r.text));
+        }
+        srcs.push(Src { path: p.clone(), text, flags: strip_std(&file_flags[i]) });
+    }
+    if first {
+        bail!("nothing to instrument");
+    }
+    let exe = if cx.external() {
+        let repl: Vec<(String, String)> = srcs
+            .iter()
+            .filter_map(|s| s.text.as_ref().map(|t| (rel(cfg, &s.path), t.to_string())))
+            .collect();
+        build::external_build(cfg, b, &strip_std(&b.flags), dir, &repl)?
+    } else {
+        cx.link_exe(b, srcs, &strip_std(lflags), dir, cx.jobs)?
+    };
+    Ok(Traced { exe, units })
+}
+
+fn trace_run(cfg: &Config, exe: &Path, dir: &Path, env: &BTreeMap<String, String>, from: u64, lim: u64, dlim: u64) -> Result<(RunData, PathBuf)> {
+    let run_dir = dir.join("run");
+    let tr = run_dir.join("zure.trace");
+    let mut env = env.clone();
+    env.insert("ZURE_TRACE".into(), tr.to_string_lossy().into_owned());
+    env.insert("ZURE_TRACE_FROM".into(), from.to_string());
+    env.insert("ZURE_TRACE_LIMIT".into(), lim.to_string());
+    env.insert("ZURE_TRACE_DLIMIT".into(), dlim.to_string());
+    let data = build::run(cfg, exe, &run_dir, &env)?;
+    Ok((data, tr))
+}
+
+const NEVER: u64 = 9_000_000_000_000_000_000;
+
+/// Digest pass, then full values from the first mismatch.
+fn trace_pair(cx: &Cx, base: (&Path, &Build), tgt: (&Path, &Build), dir: &Path, units: &HashMap<String, UnitInfo>, sink: &Sink) -> Result<(TraceResult, RunData)> {
+    let cfg = cx.cfg;
+    let lc = &cfg.locate;
+    let tol = Tol::from_cfg(&cfg.compare);
+    let (from, lim, dlim) = if lc.digest {
+        sink(Ev::Log("  digest pass".into()));
+        let (_, bt) = trace_run(cfg, base.0, &dir.join("base1"), &base.1.env, NEVER, 0, lc.trace_limit)?;
+        let (_, tt) = trace_run(cfg, tgt.0, &dir.join("target1"), &tgt.1.env, NEVER, 0, lc.trace_limit)?;
+        let (k, div, recs) = trace::digest_scan(&bt, &tt, lc.rank)?;
+        match k {
+            Some(k) => {
+                sink(Ev::Log(format!("  first digest mismatch at record {k}; full pass")));
+                (k, lc.window, 0)
+            }
+            None => {
+                let (data, _) = trace_run(cfg, tgt.0, &dir.join("target1x"), &tgt.1.env, NEVER, 0, 1)?;
+                let res = TraceResult { records: recs, divergence: div, ..Default::default() };
+                return Ok((res, data));
+            }
+        }
+    } else {
+        (1, lc.trace_limit, 0)
+    };
+    let (_, bt) = trace_run(cfg, base.0, &dir.join("base2"), &base.1.env, from, lim, dlim)?;
+    let (tdata, tt) = trace_run(cfg, tgt.0, &dir.join("target2"), &tgt.1.env, from, lim, dlim)?;
+    let mut r = trace::compare(&bt, &tt, lc.rank, units, lc.ulp_tol, &tol)?;
+    if lc.digest {
+        r.first_digest = Some(from);
+    }
+    Ok((r, tdata))
+}
+
 pub fn locate(cfg: &Config, target: &str, sink: &Sink) -> Result<LocateReport> {
+    let cx = Cx::new(cfg)?;
     let bi = cfg.baseline();
     let ti = cfg.index_of(target).ok_or_else(|| anyhow!("unknown build: {target}"))?;
     if ti == bi {
@@ -244,20 +416,31 @@ pub fn locate(cfg: &Config, target: &str, sink: &Sink) -> Result<LocateReport> {
     }
     let (bl, tl) = (cfg.label(bi), cfg.label(ti));
     let (bb, tb) = (&cfg.builds[bi], &cfg.builds[ti]);
-    let srcs = fortran::module_order(&cfg.sources()?);
-    let inc = incs(cfg, &srcs);
-    let tol = Tol::from_cfg(&cfg.compare);
     let ldir = cfg.work_dir().join("locate").join(slug(&tl));
-    let _ = std::fs::remove_dir_all(&ldir);
     let log = |s: String| sink(Ev::Log(s));
-    let is_zure = |d: &RunData, base: &RunData| diff(base, d, &tol, None, 1.0).verdict() == Verdict::Zure;
+    let n = cx.files.len();
 
     log(format!("locate: {tl} vs baseline {bl}"));
-    let base_exe = build_exe(cfg, bi, &srcs, &ldir.join("base"))?;
-    let base = build::run(cfg, &base_exe, &ldir.join("base").join("run"), &bb.env)?;
-    let tgt_exe = build_exe(cfg, ti, &srcs, &ldir.join("target"))?;
-    let tgt = build::run(cfg, &tgt_exe, &ldir.join("target").join("run"), &tb.env)?;
-    let verdict = diff(&base, &tgt, &tol, None, 1.0).verdict();
+    let bdir = ldir.join("base");
+    let base_exe = cx.exe(bi, &bdir, cx.jobs)?;
+    let first = build::run(cfg, &base_exe, &bdir.join("run0"), &bb.env)?;
+    let mut others = Vec::new();
+    for nb in &cfg.noise.builds {
+        if let Some(j) = cfg.index_of(nb) {
+            let d = ldir.join(format!("noise_{}", slug(nb)));
+            let r = cx.exe(j, &d, cx.jobs).and_then(|e| build::run(cfg, &e, &d.join("run0"), &cfg.builds[j].env));
+            match r {
+                Ok(x) => others.push(x),
+                Err(e) => log(format!("noise build {nb} failed: {e:#}")),
+            }
+        }
+    }
+    let reference = reference(cfg, &base_exe, &bdir, first, others, sink);
+    let is_zure = |d: &RunData| judge(cfg, &reference, d).verdict() == Verdict::Zure;
+    let tdir = ldir.join("target");
+    let tgt_exe = cx.exe(ti, &tdir, cx.jobs)?;
+    let tgt = build::run(cfg, &tgt_exe, &tdir.join("run0"), &tb.env)?;
+    let verdict = judge(cfg, &reference, &tgt).verdict();
     let mut rep = LocateReport {
         target: tl.clone(),
         baseline: bl.clone(),
@@ -272,70 +455,61 @@ pub fn locate(cfg: &Config, target: &str, sink: &Sink) -> Result<LocateReport> {
         log(format!("{tl}: {} — tracing anyway for first difference", verdict.text()));
     }
 
-    // ---- stage 1: file bisection (same compiler only)
-    let bcmd = cfg.compiler_cmd(&bb.compiler);
-    let tcmd = cfg.compiler_cmd(&tb.compiler);
-    let same = bcmd == tcmd;
-    let mut mix_link_target = false;
-    if !same {
-        rep.files_note = Some("different compilers: objects cannot be mixed, file bisection skipped".into());
+    // ---- stage 1: file search (same compiler, direct build)
+    let same = cfg.compiler_cmd(&bb.compiler) == cfg.compiler_cmd(&tb.compiler);
+    let mut link_target = false;
+    if cx.external() {
+        rep.files_note = Some("external build system: file search skipped".into());
+    } else if !same {
+        rep.files_note = Some("different compilers: objects cannot be mixed, file search skipped".into());
     } else if cfg.locate.skip_files {
         rep.files_note = Some("skipped (locate.skip_files)".into());
-    } else if verdict == Verdict::Zure && srcs.len() > 1 {
-        log("stage 1: file bisection".into());
-        let ua: Vec<Unit> = srcs.iter().map(|s| Unit { src: s, flags: &bb.flags }).collect();
-        let ub: Vec<Unit> = srcs.iter().map(|s| Unit { src: s, flags: &tb.flags }).collect();
-        let oa = compile_all(&bcmd, &ua, &ldir.join("objA"), &inc)?;
-        let ob = compile_all(&bcmd, &ub, &ldir.join("objB"), &inc)?;
+    } else if verdict == Verdict::Zure && n > 1 {
+        log("stage 1: file search (ddmin)".into());
+        let tc = cx.tc(bb);
+        let mk = |flags: &Vec<String>| -> Vec<Src> {
+            cx.files.iter().map(|p| Src { path: p.clone(), text: None, flags: flags.clone() }).collect()
+        };
+        let oa = compile_all(&tc, &mk(&bb.flags), &cx.deps, &cx.cache(), &cx.incs, cx.jobs)?;
+        let ob = compile_all(&tc, &mk(&tb.flags), &cx.deps, &cx.cache(), &cx.incs, cx.jobs)?;
+        let mut memo: HashMap<(Vec<usize>, bool), bool> = HashMap::new();
         let mut k = 0;
-        let mut test = |mask: &[bool], lflags: &[String]| -> Result<bool> {
+        let mut test = |set: &[usize], lt: bool| -> Result<bool> {
+            let mut key = set.to_vec();
+            key.sort();
+            if let Some(&v) = memo.get(&(key.clone(), lt)) {
+                return Ok(v);
+            }
             k += 1;
             let objs: Vec<PathBuf> =
-                mask.iter().enumerate().map(|(i, &t)| if t { ob[i].clone() } else { oa[i].clone() }).collect();
+                (0..n).map(|i| if set.contains(&i) { ob[i].clone() } else { oa[i].clone() }).collect();
             let d = ldir.join("mix").join(k.to_string());
             let exe = d.join(exe_name());
-            link(&bcmd, lflags, &objs, &cfg.project.link_flags, &exe)?;
+            link(&tc.cmd, if lt { &tb.flags } else { &bb.flags }, &objs, &cfg.project.link_flags, &exe)?;
             let data = build::run(cfg, &exe, &d.join("run"), &tb.env)?;
-            Ok(is_zure(&data, &base))
+            let z = is_zure(&data);
+            let names: Vec<String> = key.iter().map(|&i| rel(cfg, &cx.files[i])).collect();
+            sink(Ev::Log(format!("  [{}] -> {}", names.join(", "), if z { "ZURE" } else { "ok" })));
+            memo.insert((key, lt), z);
+            Ok(z)
         };
-        let n = srcs.len();
-        let all = vec![true; n];
-        if !test(&all, &bb.flags)? {
-            if test(&all, &tb.flags)? {
-                mix_link_target = true;
+        let all: Vec<usize> = (0..n).collect();
+        if !test(&all, false)? {
+            if test(&all, true)? {
+                link_target = true;
                 log("zure needs target link flags (runtime/FP environment)".into());
             } else {
                 rep.files_note = Some("zure not reproducible with mixed objects".into());
             }
         }
         if rep.files_note.is_none() {
-            let lf = if mix_link_target { &tb.flags } else { &bb.flags };
-            let mut culprits = Vec::new();
-            for i in 0..n {
-                let mut m = vec![false; n];
-                m[i] = true;
-                let z = test(&m, lf)?;
-                log(format!("  {} -> {}", rel(cfg, &srcs[i]), if z { "ZURE" } else { "ok" }));
-                if z {
-                    culprits.push(i);
-                }
+            let lt = link_target;
+            let found = if test(&[], lt)? { vec![] } else { ddmin(all, &mut |s| test(s, lt))? };
+            rep.files = found.iter().map(|&i| rel(cfg, &cx.files[i])).collect();
+            if found.len() > 1 {
+                rep.files_note = Some("zure requires these files together".into());
             }
-            if culprits.is_empty() {
-                // greedy reduction: interaction of several files
-                let mut m = all.clone();
-                for i in 0..n {
-                    m[i] = false;
-                    if !test(&m, lf)? {
-                        m[i] = true;
-                    }
-                }
-                culprits = (0..n).filter(|&i| m[i]).collect();
-                if !culprits.is_empty() {
-                    rep.files_note = Some("zure requires several files together".into());
-                }
-            }
-            rep.files = culprits.iter().map(|&i| rel(cfg, &srcs[i])).collect();
-            if rep.files.is_empty() && mix_link_target {
+            if found.is_empty() && link_target {
                 rep.files_note = Some("caused by link-time flags only (e.g. FTZ/DAZ runtime)".into());
             }
         }
@@ -343,68 +517,49 @@ pub fn locate(cfg: &Config, target: &str, sink: &Sink) -> Result<LocateReport> {
 
     // ---- stage 2: subroutine trace
     log("stage 2: subroutine trace".into());
-    let chosen: Vec<bool> = srcs
-        .iter()
-        .map(|s| rep.files.is_empty() || rep.files.contains(&rel(cfg, s)))
-        .collect();
-    let idir = ldir.join("instr");
-    std::fs::create_dir_all(&idir)?;
-    let rt = idir.join("zure_rt.f90");
-    std::fs::write(&rt, fortran::RUNTIME)?;
-    let mut isrcs = vec![rt];
-    let mut infos: HashMap<String, UnitInfo> = HashMap::new();
-    let filt = |name: &str| cfg.locate.units.is_empty() || cfg.locate.units.iter().any(|p| wild(p, name));
-    for (i, s) in srcs.iter().enumerate() {
-        if !chosen[i] {
-            isrcs.push(s.clone());
-            continue;
-        }
-        let r = fortran::instrument(s, &rel(cfg, s), &inc, &filt)?;
-        for u in r.units {
-            infos.insert(u.name.clone(), u);
-        }
-        let d = idir.join(i.to_string());
-        std::fs::create_dir_all(&d)?;
-        let p = d.join(s.file_name().unwrap());
-        std::fs::write(&p, r.text)?;
-        isrcs.push(p);
-    }
-    log(format!("instrumented {} units", infos.len()));
-    let mut tinc = inc.clone();
-    tinc.push(idir.clone());
-
-    let trace_run = |name: &str, cmd: &str, flags: Vec<&[String]>, lflags: &[String], env: &BTreeMap<String, String>| -> Result<(RunData, PathBuf)> {
-        let d = ldir.join(name);
-        let units: Vec<Unit> = isrcs.iter().zip(flags).map(|(s, f)| Unit { src: s, flags: f }).collect();
-        let objs = compile_all(cmd, &units, &d.join("obj"), &tinc)?;
-        let exe = d.join(exe_name());
-        link(cmd, lflags, &objs, &cfg.project.link_flags, &exe)?;
-        let tr = d.join("zure.trace");
-        let mut env = env.clone();
-        env.insert("ZURE_TRACE".into(), tr.to_string_lossy().into_owned());
-        env.insert("ZURE_TRACE_LIMIT".into(), cfg.locate.trace_limit.to_string());
-        let data = build::run(cfg, &exe, &d.join("run"), &env)?;
-        Ok((data, tr))
+    let globals = fortran::scan_globals(&cx.files, &cx.incs);
+    let culprit: Vec<bool> = cx.files.iter().map(|s| rep.files.contains(&rel(cfg, s))).collect();
+    let mixed = same && !cx.external() && !rep.files.is_empty();
+    let run_stage = |instr: &[bool], tag: &str| -> Result<(TraceResult, RunData, usize)> {
+        let d = ldir.join(tag);
+        let bflags: Vec<Vec<String>> = vec![bb.flags.clone(); n];
+        let base = traced_exe(&cx, &globals, bb, instr, &bflags, &bb.flags, &d.join("bexe"))?;
+        let (tflags, lf) = if mixed {
+            let f = (0..n).map(|i| if culprit[i] { tb.flags.clone() } else { bb.flags.clone() }).collect();
+            (f, if link_target { &tb.flags } else { &bb.flags })
+        } else {
+            (vec![tb.flags.clone(); n], &tb.flags)
+        };
+        let tgt = traced_exe(&cx, &globals, tb, instr, &tflags, lf, &d.join("texe"))?;
+        let units: HashMap<String, UnitInfo> = base.units.iter().map(|u| (u.name.clone(), u.clone())).collect();
+        let nu = units.len();
+        let (tr, tdata) = trace_pair(&cx, (&base.exe, bb), (&tgt.exe, tb), &d, &units, sink)?;
+        Ok((tr, tdata, nu))
     };
-    let n = isrcs.len();
-    let bflags: Vec<&[String]> = (0..n).map(|_| bb.flags.as_slice()).collect();
-    let (bdata, btr) = trace_run("trace_base", &bcmd, bflags, &bb.flags, &bb.env)?;
-    let (tdata, ttr) = if same && !rep.files.is_empty() {
-        let tflags: Vec<&[String]> = (0..n)
-            .map(|k| if k > 0 && chosen[k - 1] { tb.flags.as_slice() } else { bb.flags.as_slice() })
-            .collect();
-        let lf = if mix_link_target { &tb.flags } else { &bb.flags };
-        trace_run("trace_target", &bcmd, tflags, lf, &tb.env)?
-    } else {
-        let tflags: Vec<&[String]> = (0..n).map(|_| tb.flags.as_slice()).collect();
-        trace_run("trace_target", &tcmd, tflags, &tb.flags, &tb.env)?
-    };
-    if verdict == Verdict::Zure && !is_zure(&tdata, &bdata) {
-        rep.trace_note = Some("instrumentation changed optimization; zure did not reproduce in traced build".into());
+    let instr: Vec<bool> = (0..n).map(|i| rep.files.is_empty() || culprit[i]).collect();
+    let (mut tr, tdata, nu) = run_stage(&instr, "trace")?;
+    log(format!("instrumented {nu} units"));
+    if verdict == Verdict::Zure && !is_zure(&tdata) {
+        let others: Vec<bool> = culprit.iter().map(|c| !c).collect();
+        if mixed && others.iter().any(|&x| x) {
+            log("zure vanished under instrumentation; retrying with culprit files untouched".into());
+            let (tr2, tdata2, _) = run_stage(&others, "trace_boundary")?;
+            if is_zure(&tdata2) {
+                tr = tr2;
+                rep.trace_note = Some(format!(
+                    "instrumentation hid the zure; {} left uninstrumented, difference shown at the calls into it",
+                    rep.files.join(", ")
+                ));
+            } else {
+                rep.trace_note = Some("instrumentation changed optimization; zure did not reproduce in traced builds".into());
+            }
+        } else {
+            rep.trace_note = Some("instrumentation changed optimization; zure did not reproduce in traced build".into());
+        }
     }
-    let tr = trace::compare(&btr, &ttr, &infos, cfg.locate.ulp_tol, &tol)?;
     if tr.first_diff.is_none() && tr.divergence.is_none() && rep.trace_note.is_none() {
-        rep.trace_note = Some("traces identical: zure originates outside traced units (main program, untraced or pure procedures)".into());
+        rep.trace_note =
+            Some("traces identical: zure originates outside traced units (main program, untraced or pure procedures)".into());
     }
     rep.trace = Some(tr);
     rep.hints = crate::report::hints(cfg, bi, ti, &rep);
@@ -413,4 +568,23 @@ pub fn locate(cfg: &Config, target: &str, sink: &Sink) -> Result<LocateReport> {
     res.locates.insert(tl.clone(), rep.clone());
     save_results(cfg, &res)?;
     Ok(rep)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ddmin_single_and_pair() {
+        let mut calls = 0;
+        let r = ddmin((0..16).collect(), &mut |s| {
+            calls += 1;
+            Ok(s.contains(&11))
+        })
+        .unwrap();
+        assert_eq!(r, vec![11]);
+        assert!(calls < 16, "{calls}");
+        let r = ddmin((0..8).collect(), &mut |s| Ok(s.contains(&2) && s.contains(&6))).unwrap();
+        assert_eq!(r, vec![2, 6]);
+    }
 }

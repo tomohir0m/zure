@@ -174,17 +174,6 @@ fn parse_special(b: &[u8], i: usize) -> Option<(f64, usize)> {
     Some((if neg { -v } else { v }, end))
 }
 
-/// Parse a single token (trace values).
-pub fn parse_token(t: &str) -> Option<f64> {
-    let b = t.as_bytes();
-    if let Some((v, end)) = parse_num(b, 0) {
-        if end == b.len() {
-            return Some(v);
-        }
-    }
-    parse_special(b, 0).filter(|&(_, e)| e == b.len()).map(|(v, _)| v)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -207,13 +196,5 @@ mod tests {
         let (n, s) = scan_line("step 10: x=-1.25E-3, y=+.5");
         assert_eq!(n, vec![10.0, -1.25e-3, 0.5]);
         assert_eq!(s, "step #: x=#, y=#");
-    }
-
-    #[test]
-    fn tokens() {
-        assert_eq!(parse_token("1.0000000000000000E+003"), Some(1000.0));
-        assert_eq!(parse_token("-7"), Some(-7.0));
-        assert!(parse_token("NaN").unwrap().is_nan());
-        assert_eq!(parse_token("abc"), None);
     }
 }

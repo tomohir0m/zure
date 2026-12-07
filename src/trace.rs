@@ -1,71 +1,127 @@
-//! Streaming comparison of subroutine traces.
+//! Streaming comparison of binary subroutine traces.
 
 use crate::compare::{err, passes, Tol};
 use crate::fortran::UnitInfo;
-use crate::numparse::parse_token;
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Lines};
-use std::path::Path;
+use std::io::{BufReader, ErrorKind, Read};
+use std::path::{Path, PathBuf};
+
+enum Data {
+    Full { esz: usize, bytes: Vec<u8> },
+    Digest(i32),
+}
+
+struct Var {
+    label: String,
+    code: i32,
+    n: usize,
+    data: Data,
+}
 
 struct Event {
+    mode: i32,
     tag: char,
     name: String,
-    vars: Vec<(String, Vec<f64>)>,
+    vars: Vec<Var>,
 }
 
 struct Reader {
-    lines: Lines<BufReader<File>>,
-    pending: Option<String>,
+    r: BufReader<File>,
+    path: PathBuf,
+    pending: Option<i32>,
     limited: bool,
 }
 
 impl Reader {
     fn open(p: &Path) -> Result<Self> {
         let f = File::open(p).with_context(|| format!("no trace {}", p.display()))?;
-        Ok(Self { lines: BufReader::new(f).lines(), pending: None, limited: false })
+        Ok(Self { r: BufReader::with_capacity(1 << 20, f), path: p.to_path_buf(), pending: None, limited: false })
     }
 
-    fn line(&mut self) -> Option<String> {
-        self.pending.take().or_else(|| self.lines.next().and_then(|r| r.ok()))
+    fn i32(&mut self) -> Result<Option<i32>> {
+        let mut b = [0u8; 4];
+        match self.r.read_exact(&mut b) {
+            Ok(()) => Ok(Some(i32::from_ne_bytes(b))),
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof => Ok(None),
+            Err(e) => Err(e.into()),
+        }
     }
 
-    fn next(&mut self) -> Option<Event> {
-        let head = loop {
-            let l = self.line()?;
-            if l.starts_with("@L") {
-                self.limited = true;
-                return None;
-            }
-            if l.starts_with('@') {
-                break l;
-            }
+    fn need(&mut self) -> Result<i32> {
+        match self.i32()? {
+            Some(v) => Ok(v),
+            None => bail!("truncated trace {}", self.path.display()),
+        }
+    }
+
+    fn bytes(&mut self, n: usize) -> Result<Vec<u8>> {
+        if n > 1 << 34 {
+            bail!("corrupt trace {}: record of {n} bytes", self.path.display());
+        }
+        let mut v = vec![0u8; n];
+        self.r.read_exact(&mut v).with_context(|| format!("truncated trace {}", self.path.display()))?;
+        Ok(v)
+    }
+
+    fn next(&mut self) -> Result<Option<Event>> {
+        let m = match self.pending.take() {
+            Some(m) => m,
+            None => match self.i32()? {
+                Some(m) => m,
+                None => return Ok(None),
+            },
         };
-        let tag = head.chars().nth(1).unwrap_or('?');
-        let name = head.get(2..).unwrap_or("").trim().to_string();
-        let mut vars: Vec<(String, Vec<f64>)> = Vec::new();
-        while let Some(l) = self.line() {
-            if l.starts_with('@') {
+        match m {
+            -3 => {
+                self.limited = true;
+                return Ok(None);
+            }
+            -1 => {}
+            x => bail!("corrupt trace {}: unexpected marker {x}", self.path.display()),
+        }
+        let mode = self.need()?;
+        let tag = char::from_u32(self.need()? as u32).unwrap_or('?');
+        let nl = self.need()? as usize;
+        let name = String::from_utf8_lossy(&self.bytes(nl)?).trim().to_string();
+        let mut vars = Vec::new();
+        loop {
+            let Some(l) = self.i32()? else { break };
+            if l <= 0 {
                 self.pending = Some(l);
                 break;
             }
-            let vals = |s: &str| -> Vec<f64> {
-                s.split_whitespace().map(|t| parse_token(t).unwrap_or(f64::NAN)).collect()
-            };
-            if l.starts_with(char::is_whitespace) {
-                if let Some(v) = vars.last_mut() {
-                    v.1.extend(vals(&l));
-                }
+            let label = String::from_utf8_lossy(&self.bytes(l as usize)?).to_string();
+            let code = self.need()?;
+            let n = self.need()?.max(0) as usize;
+            let data = if mode == 2 {
+                let esz = self.need()?.max(0) as usize;
+                Data::Full { esz, bytes: self.bytes(n * esz)? }
             } else {
-                let mut it = l.splitn(2, char::is_whitespace);
-                let label = it.next().unwrap_or("").to_string();
-                vars.push((label, vals(it.next().unwrap_or(""))));
-            }
+                Data::Digest(self.need()?)
+            };
+            vars.push(Var { label, code, n, data });
         }
-        Some(Event { tag, name, vars })
+        Ok(Some(Event { mode, tag, name, vars }))
     }
+}
+
+/// Decode a full record into f64 values (complex: re, im interleaved).
+fn values(v: &Var) -> Option<Vec<f64>> {
+    let Data::Full { esz, bytes } = &v.data else { return None };
+    let esz = *esz;
+    let (w, f): (usize, fn(&[u8]) -> f64) = match (v.code, esz) {
+        (1, 4) | (3, 8) => (4, |c| f32::from_ne_bytes(c.try_into().unwrap()) as f64),
+        (1, 8) | (3, 16) => (8, |c| f64::from_ne_bytes(c.try_into().unwrap())),
+        (2 | 4, 1) => (1, |c| c[0] as i8 as f64),
+        (2 | 4, 2) => (2, |c| i16::from_ne_bytes(c.try_into().unwrap()) as f64),
+        (2 | 4, 4) => (4, |c| i32::from_ne_bytes(c.try_into().unwrap()) as f64),
+        (2 | 4, 8) => (8, |c| i64::from_ne_bytes(c.try_into().unwrap()) as f64),
+        _ => return None,
+    };
+    Some(bytes.chunks_exact(w).map(f).collect())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -90,6 +146,8 @@ pub struct Hit {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TraceResult {
     pub records: u64,
+    /// First record whose digest differs (digest pass).
+    pub first_digest: Option<u64>,
     pub first_diff: Option<Hit>,
     pub first_significant: Option<Hit>,
     pub divergence: Option<String>,
@@ -99,6 +157,10 @@ pub struct TraceResult {
 pub fn var_desc(label: &str) -> String {
     if let Some(r) = label.strip_prefix('=') {
         format!("result {r}")
+    } else if let Some(r) = label.strip_prefix('^') {
+        format!("host {r}")
+    } else if let Some((m, v)) = label.split_once("::") {
+        format!("module {m} :: {v}")
     } else if let Some(r) = label.strip_prefix('/') {
         let (blk, name) = r.split_once('/').unwrap_or(("", r));
         format!("COMMON /{blk}/ {name}")
@@ -107,9 +169,14 @@ pub fn var_desc(label: &str) -> String {
     }
 }
 
-fn index_str(k: usize, len: usize, dims: Option<&Vec<(i64, i64)>>) -> String {
+fn index_str(k: usize, len: usize, complex: bool, dims: Option<&Vec<(i64, i64)>>) -> String {
+    let (k, len, part) = if complex {
+        (k / 2, len / 2, if k % 2 == 0 { ".re" } else { ".im" })
+    } else {
+        (k, len, "")
+    };
     if len <= 1 {
-        return String::new();
+        return part.to_string();
     }
     if let Some(d) = dims {
         let total: i64 = d.iter().map(|(l, h)| (h - l + 1).max(0)).product();
@@ -121,26 +188,80 @@ fn index_str(k: usize, len: usize, dims: Option<&Vec<(i64, i64)>>) -> String {
                 sub.push((l + r % ext).to_string());
                 r /= ext;
             }
-            return format!("({})", sub.join(","));
+            return format!("({}){part}", sub.join(","));
         }
     }
-    format!("[{}]", k + 1)
+    format!("[{}]{part}", k + 1)
 }
 
+fn find_trace(base: &Path, rank: usize) -> PathBuf {
+    let r = PathBuf::from(format!("{}.{rank}", base.display()));
+    if r.exists() { r } else { base.to_path_buf() }
+}
+
+fn same_shape(a: &Event, b: &Event) -> Option<String> {
+    if a.tag != b.tag || a.name != b.name {
+        let w = |e: &Event| format!("{} {}", if e.tag == 'E' { "enter" } else { "leave" }, e.name);
+        return Some(format!("call sequence diverges: baseline {} vs target {}", w(a), w(b)));
+    }
+    if a.vars.len() != b.vars.len() {
+        return Some(format!("{}: different variables recorded", a.name));
+    }
+    for (x, y) in a.vars.iter().zip(&b.vars) {
+        if x.label != y.label || x.n != y.n {
+            return Some(format!("{} {}: different shape", a.name, x.label));
+        }
+    }
+    None
+}
+
+/// Pass 1: first record whose digests differ.
+pub fn digest_scan(base: &Path, tgt: &Path, rank: usize) -> Result<(Option<u64>, Option<String>, u64)> {
+    let mut ra = Reader::open(&find_trace(base, rank))?;
+    let mut rb = Reader::open(&find_trace(tgt, rank))?;
+    let mut rec = 0u64;
+    loop {
+        let (a, b) = match (ra.next()?, rb.next()?) {
+            (Some(a), Some(b)) => (a, b),
+            (None, None) => return Ok((None, None, rec)),
+            _ => {
+                let d = (!(ra.limited || rb.limited)).then(|| format!("trace length differs after {rec} records"));
+                return Ok((None, d, rec));
+            }
+        };
+        rec += 1;
+        if let Some(d) = same_shape(&a, &b) {
+            return Ok((Some(rec), Some(format!("record {rec}: {d}")), rec));
+        }
+        for (x, y) in a.vars.iter().zip(&b.vars) {
+            let differ = match (&x.data, &y.data) {
+                (Data::Digest(p), Data::Digest(q)) => p != q,
+                (Data::Full { bytes: p, .. }, Data::Full { bytes: q, .. }) => p != q,
+                _ => true,
+            };
+            if differ {
+                return Ok((Some(rec), None, rec));
+            }
+        }
+    }
+}
+
+/// Pass 2: compare full values (records written in full mode).
 pub fn compare(
     base: &Path,
     tgt: &Path,
+    rank: usize,
     units: &HashMap<String, UnitInfo>,
     ulp_tol: u64,
     tol: &Tol,
 ) -> Result<TraceResult> {
-    let mut ra = Reader::open(base)?;
-    let mut rb = Reader::open(tgt)?;
+    let mut ra = Reader::open(&find_trace(base, rank))?;
+    let mut rb = Reader::open(&find_trace(tgt, rank))?;
     let mut res = TraceResult::default();
     let mut calls: HashMap<String, u64> = HashMap::new();
     let mut stack: Vec<(String, u64)> = Vec::new();
     loop {
-        let (a, b) = match (ra.next(), rb.next()) {
+        let (a, b) = match (ra.next()?, rb.next()?) {
             (None, None) => break,
             (Some(a), Some(b)) => (a, b),
             _ => {
@@ -151,15 +272,8 @@ pub fn compare(
             }
         };
         res.records += 1;
-        if a.tag != b.tag || a.name != b.name {
-            res.divergence = Some(format!(
-                "call sequence diverges at record {}: baseline {} {} vs target {} {}",
-                res.records,
-                if a.tag == 'E' { "enter" } else { "leave" },
-                a.name,
-                if b.tag == 'E' { "enter" } else { "leave" },
-                b.name
-            ));
+        if let Some(d) = same_shape(&a, &b) {
+            res.divergence = Some(format!("record {}: {d}", res.records));
             break;
         }
         let call = if a.tag == 'E' {
@@ -167,96 +281,166 @@ pub fn compare(
             *c += 1;
             *c
         } else {
-            stack.iter().rev().find(|s| s.0 == a.name).map(|s| s.1).unwrap_or(0)
+            stack.last().map(|s| s.1).unwrap_or(0)
         };
-        let mut fd: Option<(usize, usize, usize)> = None; // var, idx, ndiff
-        let mut sig: Option<(usize, usize, usize)> = None;
-        let mut bad = false;
-        for (vi, ((la, va), (lb, vb))) in a.vars.iter().zip(&b.vars).enumerate() {
-            if la != lb || va.len() != vb.len() {
-                res.divergence = Some(format!(
-                    "record {}: {} {} has different shape",
-                    res.records, a.name, la
-                ));
-                bad = true;
+        if a.mode == 2 && b.mode == 2 {
+            let mut fd: Option<(usize, usize, usize)> = None;
+            let mut sig: Option<(usize, usize, usize)> = None;
+            let mut dec: Vec<(Vec<f64>, Vec<f64>)> = Vec::new();
+            for (vi, (x, y)) in a.vars.iter().zip(&b.vars).enumerate() {
+                let (va, vb) = match (values(x), values(y)) {
+                    (Some(p), Some(q)) => (p, q),
+                    _ => {
+                        // unknown precision: bitwise
+                        let eq = matches!((&x.data, &y.data), (Data::Full { bytes: p, .. }, Data::Full { bytes: q, .. }) if p == q);
+                        if !eq && fd.is_none() {
+                            fd = Some((vi, usize::MAX, 1));
+                        }
+                        dec.push((vec![], vec![]));
+                        continue;
+                    }
+                };
+                if va.len() != vb.len() {
+                    res.divergence = Some(format!("record {}: {} size differs", res.records, x.label));
+                    break;
+                }
+                let mut first = None;
+                let mut worst: Option<(usize, f64)> = None;
+                let mut nd = 0;
+                for i in 0..va.len() {
+                    let e = err(va[i], vb[i], tol.f32);
+                    if e.ulp > ulp_tol {
+                        nd += 1;
+                        first.get_or_insert(i);
+                    }
+                    if !passes(&e, tol) && worst.map_or(true, |w| e.rel > w.1) {
+                        worst = Some((i, e.rel));
+                    }
+                }
+                if fd.is_none() {
+                    if let Some(i) = first {
+                        fd = Some((vi, i, nd));
+                    }
+                }
+                if sig.is_none() {
+                    if let Some((i, _)) = worst {
+                        sig = Some((vi, i, nd));
+                    }
+                }
+                dec.push((va, vb));
+            }
+            if res.divergence.is_some() {
                 break;
             }
-            let mut first = None;
-            let mut worst: Option<(usize, f64)> = None;
-            let mut nd = 0;
-            for i in 0..va.len() {
-                let e = err(va[i], vb[i], tol.f32);
-                if e.ulp > ulp_tol {
-                    nd += 1;
-                    first.get_or_insert(i);
+            let mk = |(vi, i, nd): (usize, usize, usize), stack: &[(String, u64)]| -> Hit {
+                let x = &a.vars[vi];
+                let (va, vb) = &dec[vi];
+                let (bv, tv) = if i == usize::MAX { (f64::NAN, f64::NAN) } else { (va[i], vb[i]) };
+                let e = err(bv, tv, tol.f32);
+                let info = units.get(&a.name);
+                let (culprit, where_) = if a.tag == 'X' {
+                    (a.name.clone(), format!("inside {} (between entry and return)", a.name))
+                } else {
+                    let c = stack.last().map(|s| s.0.clone()).unwrap_or_else(|| "main program".into());
+                    (c.clone(), format!("in {c}, before calling {}", a.name))
+                };
+                let mut st: Vec<String> = stack.iter().map(|s| format!("{}#{}", s.0, s.1)).collect();
+                if a.tag == 'E' {
+                    st.push(format!("{}#{}", a.name, call));
                 }
-                if !passes(&e, tol) && worst.map_or(true, |w| e.rel > w.1) {
-                    worst = Some((i, e.rel));
+                Hit {
+                    record: res.records,
+                    unit: a.name.clone(),
+                    file: info.map(|u| u.file.clone()).unwrap_or_default(),
+                    call,
+                    at: if a.tag == 'E' { "entry".into() } else { "exit".into() },
+                    var: var_desc(&x.label),
+                    index: if i == usize::MAX {
+                        " (bitwise)".into()
+                    } else {
+                        index_str(i, va.len(), x.code == 3, info.and_then(|u| u.dims.get(&x.label)))
+                    },
+                    base: bv,
+                    target: tv,
+                    rel: e.rel,
+                    ulp: e.ulp,
+                    n_diff: nd,
+                    culprit,
+                    where_,
+                    stack: st,
                 }
-            }
-            if fd.is_none() {
-                if let Some(i) = first {
-                    fd = Some((vi, i, nd));
-                }
-            }
-            if sig.is_none() {
-                if let Some((i, _)) = worst {
-                    sig = Some((vi, i, nd));
-                }
-            }
-        }
-        if bad {
-            break;
-        }
-        let mk = |(vi, i, nd): (usize, usize, usize), stack: &[(String, u64)]| -> Hit {
-            let (label, va) = &a.vars[vi];
-            let vb = &b.vars[vi].1;
-            let e = err(va[i], vb[i], tol.f32);
-            let info = units.get(&a.name);
-            let caller = stack.last().map(|s| s.0.clone());
-            let (culprit, where_) = if a.tag == 'X' {
-                (a.name.clone(), format!("inside {} (between entry and return)", a.name))
-            } else {
-                let c = caller.clone().unwrap_or_else(|| "main program".into());
-                (c.clone(), format!("in {c}, before calling {}", a.name))
             };
-            let mut st: Vec<String> = stack.iter().map(|s| format!("{}#{}", s.0, s.1)).collect();
-            if a.tag == 'E' {
-                st.push(format!("{}#{}", a.name, call));
+            if res.first_diff.is_none() {
+                if let Some(f) = fd {
+                    res.first_diff = Some(mk(f, &stack));
+                }
             }
-            Hit {
-                record: res.records,
-                unit: a.name.clone(),
-                file: info.map(|u| u.file.clone()).unwrap_or_default(),
-                call,
-                at: if a.tag == 'E' { "entry".into() } else { "exit".into() },
-                var: var_desc(label),
-                index: index_str(i, va.len(), info.and_then(|u| u.dims.get(label))),
-                base: va[i],
-                target: vb[i],
-                rel: e.rel,
-                ulp: e.ulp,
-                n_diff: nd,
-                culprit,
-                where_,
-                stack: st,
+            if let Some(s) = sig {
+                res.first_significant = Some(mk(s, &stack));
+                break;
             }
-        };
-        if res.first_diff.is_none() {
-            if let Some(f) = fd {
-                res.first_diff = Some(mk(f, &stack));
-            }
-        }
-        if let Some(s) = sig {
-            res.first_significant = Some(mk(s, &stack));
-            break;
         }
         if a.tag == 'E' {
             stack.push((a.name.clone(), call));
-        } else if let Some(p) = stack.iter().rposition(|s| s.0 == a.name) {
-            stack.truncate(p);
+        } else {
+            stack.pop();
         }
     }
     res.truncated = ra.limited || rb.limited;
     Ok(res)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ev(out: &mut Vec<u8>, mode: i32, tag: u8, name: &str, vars: &[(&str, i32, &[f64])]) {
+        let w = |o: &mut Vec<u8>, v: i32| o.extend(v.to_ne_bytes());
+        w(out, -1);
+        w(out, mode);
+        w(out, tag as i32);
+        w(out, name.len() as i32);
+        out.extend(name.as_bytes());
+        for (l, code, vals) in vars {
+            w(out, l.len() as i32);
+            out.extend(l.as_bytes());
+            w(out, *code);
+            let n = if *code == 3 { vals.len() / 2 } else { vals.len() };
+            w(out, n as i32);
+            if mode == 2 {
+                w(out, if *code == 3 { 16 } else { 8 });
+                for v in *vals {
+                    out.extend(v.to_ne_bytes());
+                }
+            } else {
+                w(out, vals.iter().fold(0i32, |a, v| a ^ (v.to_bits() as i32) ^ ((v.to_bits() >> 32) as i32)));
+            }
+        }
+    }
+
+    #[test]
+    fn locate_in_callee() {
+        let dir = std::env::temp_dir().join(format!("zure_tr_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mk = |p: &str, x: f64, mode: i32| {
+            let mut b = Vec::new();
+            ev(&mut b, mode, b'E', "MAIN2", &[]);
+            ev(&mut b, mode, b'E', "CALC", &[("X", 1, &[1.0, 2.0])]);
+            ev(&mut b, mode, b'X', "CALC", &[("X", 1, &[1.0, x]), ("C", 3, &[1.0, x])]);
+            ev(&mut b, mode, b'X', "MAIN2", &[]);
+            std::fs::write(dir.join(p), b).unwrap();
+        };
+        mk("a", 2.0, 1);
+        mk("b", 2.5, 1);
+        let (k, d, _) = digest_scan(&dir.join("a"), &dir.join("b"), 0).unwrap();
+        assert_eq!((k, d), (Some(3), None));
+        mk("a", 2.0, 2);
+        mk("b", 2.5, 2);
+        let tol = Tol { abs: 0.0, rel: 1e-10, ulp: 0, f32: false, auto_abs: false };
+        let r = compare(&dir.join("a"), &dir.join("b"), 0, &HashMap::new(), 0, &tol).unwrap();
+        let h = r.first_diff.unwrap();
+        assert_eq!((h.unit.as_str(), h.at.as_str(), h.index.as_str()), ("CALC", "exit", "[2]"));
+        assert_eq!(h.stack, vec!["MAIN2#1".to_string(), "CALC#1".to_string()]);
+        assert_eq!(index_str(3, 4, true, None), "[2].im");
+    }
 }

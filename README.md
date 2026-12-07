@@ -7,13 +7,16 @@
 ## 特徴
 
 - 既存プログラムをそのまま使う。ソース・実行方法・出力ファイルを `zure.toml` に書くだけ
-- 出力を数値として比較（書式差、`1.0D+00`、`-0.0`、`0.123-100` などを吸収）
-- 絶対誤差・相対誤差・ULP で判定。不要な行は正規表現で除外
-- 基準ビルドの繰り返し実行と「等価ビルド」からノイズ床を推定し、それを超えるズレだけを ZURE と判定
+- Make / CMake / fpm など既存のビルドシステムも利用可（`project.build`）
+- 出力を数値として比較（書式差、`1.0D+00`、`-0.0`、`0.123-100` などを吸収）。テキストのほか、Fortran unformatted、生バイナリ、NetCDF（`ncdump`）、HDF5（`h5dump`）、任意の変換コマンドに対応
+- 絶対誤差・相対誤差・ULP で判定。0 付近の値は列ごとのスケールで判定（`auto_abs`）。不要な行は正規表現で除外
+- 基準ビルドの繰り返し実行と「等価ビルド」からノイズ床を推定し、それを超えるズレだけを ZURE と判定（`run` と `locate` で同じ判定）
 - 原因特定（`locate`）
-  1. ファイル二分：基準／対象フラグのオブジェクトを混ぜてリンクし、ズレを生むソースを絞り込む
-  2. サブルーチン追跡：ソースを自動計装し、引数と COMMON 変数を入口・出口で記録、最初にズレた呼び出しを特定
-- 固定形式 FORTRAN 77（COMMON、INCLUDE、暗黙の型、文関数、ラベル付き RETURN/END）から現代の Fortran（モジュール、`contains`、`intent`）まで対応
+  1. ファイル探索：基準／対象フラグのオブジェクトを混ぜてリンクし、デルタデバッグ（ddmin）でズレを生むソースの最小集合を求める
+  2. サブルーチン追跡：ソースを自動計装し、引数・COMMON・モジュール変数・ホスト変数を入口・出口で記録、最初にズレた呼び出しを特定
+- 固定形式 FORTRAN 77（COMMON、INCLUDE、暗黙の型、文関数、ENTRY、ラベル付き RETURN/END）から現代の Fortran（モジュール、派生型、`allocatable`/`pointer`/`optional`、`contains`）まで対応。`#ifdef` を含む `.F`/`.F90` は先に前処理
+- OpenMP（マスタースレッドのみ記録）、MPI（ランクごとに別ファイル）で動作
+- コンパイル結果は内容ハッシュでキャッシュし、依存のないファイルは並列にコンパイル
 
 ## インストール
 
@@ -39,11 +42,15 @@ gfortran -O2            0.0          0  ✓ identical
 gfortran -O3fm       6.2e-1     6.7e15  ✗ ZURE
 
 $ zure locate "gfortran -O3fm"
-stage 1: file bisection
-  main.f -> ok
-  flux.f -> ZURE
-  update.f -> ok
+stage 1: file search (ddmin)
+  [main.f, flux.f, update.f] -> ZURE
+  [] -> ok
+  [main.f, flux.f] -> ZURE
+  [main.f] -> ok
+  [flux.f] -> ZURE
 stage 2: subroutine trace
+  digest pass
+  first digest mismatch at record 6; full pass
 files: flux.f
 → first zure: flux.f, subroutine CALC_FLUX (call #3, exit)
   variable: COMMON /STATE/ F(2)
@@ -63,13 +70,28 @@ hint: FMA contraction changes rounding; try -ffp-contract=off for CALC_FLUX
 name = "model"
 sources = ["src/*.f", "src/*.f90"]   # モジュール依存順は自動解決
 include = ["include"]
-run = "{exe} input.nml"              # {exe} はビルドした実行ファイル
-inputs = ["input.nml"]               # 実行ディレクトリにコピー
-outputs = ["stdout", "result.dat"]   # 比較対象
+run = "mpirun -np 4 {exe} \"my input.nml\""  # {exe} は実行ファイル。引用符可、`< file` で標準入力
+inputs = ["my input.nml"]            # 実行ディレクトリにコピー
+outputs = [
+  "stdout",
+  "result.dat",
+  { path = "restart.bin", format = "unformatted", dtype = "f64" },
+  { path = "field.raw", format = "raw", dtype = "f32" },
+  { path = "out.nc", format = "ncdump" },
+  { path = "out.h5", filter = "h5dump -d /u {file}" },
+]
 timeout = 600
+env = { OMP_NUM_THREADS = "4" }
+
+# 既存ビルドシステムを使う場合（プロジェクトのコピー上で実行、FC/FFLAGS も設定）
+# build = "make -B FC={fc} FFLAGS='{flags}'"
+# exe = "bin/model"
+# exclude = ["data/*"]               # コピーしないパス
 
 [compilers.flang]
 command = "flang-new"                # 省略時は名前をそのままコマンドとして使う
+# mod_flag = "-module-dir"           # .mod 出力先フラグ（省略時は作業ディレクトリ）
+# preprocess = ["-E", "-cpp"]        # 前処理結果を標準出力に出す引数
 
 [[build]]
 compiler = "gfortran"
@@ -90,6 +112,7 @@ env = { OMP_NUM_THREADS = "4" }
 abs_tol = 0.0
 rel_tol = 1e-10
 ulp_tol = 0
+auto_abs = true                      # 列の最大値 × rel_tol を絶対誤差の下限にする
 precision = "f64"                    # ULP を数える精度 (f64 / f32)
 ignore = ["elapsed", "^ *date"]
 
@@ -100,7 +123,11 @@ factor = 10.0                        # ノイズ床の何倍まで許容する�
 
 [locate]
 ulp_tol = 0                          # 追跡で「ズレ」とみなす ULP
-trace_limit = 2000000                # 記録する呼び出し数の上限
+digest = true                        # まずダイジェストだけ記録し、最初の不一致以降を全値で記録
+trace_limit = 20000000               # ダイジェストを記録する呼び出し数の上限
+window = 200000                      # 全値を記録する呼び出し数
+assumed_size = 1                     # 大きさ引継ぎ配列 (*) から記録する要素数（0 で除外）
+rank = 0                             # 比較する MPI ランク
 units = []                           # 計装するサブルーチン名（glob）
 skip_files = false
 ```
@@ -117,15 +144,30 @@ skip_files = false
 
 ## 原因特定の仕組み
 
-- 基準と対象が同じコンパイラなら、ファイルごとにフラグを入れ替えてズレを再現するファイルを探す（単独で再現しなければ複数ファイルの最小集合を探索）
-- 該当ファイルの `SUBROUTINE` / `FUNCTION` に `USE ZURE_RT` と入口・出口の記録処理を挿入（`PURE`/`ELEMENTAL` は除外、元のソースは変更しない）
-- 記録対象：実数・整数・複素数の引数（`intent(out)` は出口のみ）、COMMON 変数、関数の戻り値。大きさ引継ぎ配列（`*`）・`allocatable`/`pointer`/`optional`・手続き引数は除外
-- 両者のトレースを先頭から比べ、最初に値がずれた記録を報告
+- 基準と対象が同じコンパイラで直接ビルドする場合、フラグ違いのオブジェクトを混ぜてリンクし、ddmin でズレを再現するファイルの最小集合を求める。リンク時フラグだけが原因（FTZ/DAZ など）の場合も判別
+- 該当ファイルの `SUBROUTINE` / `FUNCTION` / `ENTRY` に入口・出口の記録処理を挿入（`PURE`/`ELEMENTAL` は除外、元のソースは変更しない）
+  - 挿入するのは F77 互換の宣言・`CALL`・`WRITE` のみ。ランタイムは計装したファイルの末尾に外部サブルーチンとして追加するため、モジュールや追加ファイルは不要
+  - 名前は `ZZRT*`、装置番号は `NEWUNIT=` で確保。計装ビルドでは `-std=` / `-pedantic` / `-Werror` を外す
+- 記録対象
+  - 実数・整数・複素数・論理型の引数（`intent(out)` は出口のみ）、COMMON 変数、関数の戻り値
+  - 使用しているモジュール変数（`USE`/`ONLY`/別名を解決）、内部手続きが参照するホスト変数
+  - 派生型は数値成分に展開（`EXTENDS` 含む、2 段まで）
+  - `allocatable` / `pointer` / `optional` は `ALLOCATED` / `ASSOCIATED` / `PRESENT` で確認してから記録
+  - 大きさ引継ぎ配列（`*`）は先頭 `assumed_size` 要素
+- トレースはバイナリ。まず変数ごとのダイジェストだけを記録して最初の不一致を探し、その地点から `window` 件だけ全値を記録して比較する
+- 最初にずれた記録を報告
   - 出口でずれた → そのサブルーチン内部が原因
   - 入口でずれた → 呼び出し元がその前に計算した値が原因
 - 最初のビット差と、許容誤差を初めて超えた地点を両方表示
+- 計装でズレが消えた場合（最適化が変わるハイゼンバグ）は、原因ファイルを計装せず周辺だけを計装して再試行し、その呼び出し境界でズレを示す
 
-計装後のソースは `zure instrument <file>` で確認できる。作業ファイルは `.zure/` に置かれる。
+計装後のソースは `zure instrument <file>` で確認できる。作業ファイルとコンパイルキャッシュは `.zure/` に置かれる。
+
+## 制限
+
+- ファイル探索（stage 1）は、直接ビルドで基準と対象が同じコンパイラの場合のみ
+- OpenMP の並列領域内の呼び出しはマスタースレッド分だけ記録する
+- 文字型・手続きポインタ・`CLASS(*)` は記録しない
 
 ## デモ
 

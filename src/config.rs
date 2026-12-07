@@ -33,15 +33,28 @@ pub struct Project {
     /// Extra include / module search dirs.
     #[serde(default)]
     pub include: Vec<String>,
-    /// Run command. `{exe}` is replaced by the built executable.
+    /// External build command (make, cmake, fpm...). `{fc}` and `{flags}` are substituted;
+    /// FC / FFLAGS / FCFLAGS are also set. Runs in a copy of the project tree.
+    #[serde(default)]
+    pub build: Option<String>,
+    /// Executable produced by `build`, relative to the project root.
+    #[serde(default)]
+    pub exe: Option<String>,
+    /// Paths (relative, glob) not copied into the build tree.
+    #[serde(default)]
+    pub exclude: Vec<String>,
+    /// Run command. `{exe}` is replaced by the executable; `< file` redirects stdin.
     #[serde(default = "d_run")]
     pub run: String,
+    /// File fed to standard input.
+    #[serde(default)]
+    pub stdin: Option<String>,
     /// Files copied into the run directory before each run.
     #[serde(default)]
     pub inputs: Vec<String>,
-    /// Files to compare. `stdout` means captured standard output.
+    /// Outputs to compare: "stdout", a path, or { path, format, dtype, filter }.
     #[serde(default = "d_outputs")]
-    pub outputs: Vec<String>,
+    pub outputs: Vec<OutputSpec>,
     #[serde(default)]
     pub link_flags: Vec<String>,
     /// Seconds per run.
@@ -49,15 +62,53 @@ pub struct Project {
     pub timeout: u64,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
-    /// Parallel builds.
+    /// Parallel jobs.
     #[serde(default)]
     pub jobs: Option<usize>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum OutputSpec {
+    Name(String),
+    Spec(OutSpec),
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutSpec {
+    pub path: String,
+    /// text (default) | raw | unformatted | ncdump | h5dump
+    #[serde(default)]
+    pub format: Option<String>,
+    /// f64 (default) | f32 | i32 | i64, for raw / unformatted
+    #[serde(default)]
+    pub dtype: Option<String>,
+    /// Command converting the file to text; `{file}` is substituted.
+    #[serde(default)]
+    pub filter: Option<String>,
+}
+
+impl OutputSpec {
+    pub fn spec(&self) -> OutSpec {
+        match self {
+            OutputSpec::Name(n) => OutSpec { path: n.clone(), format: None, dtype: None, filter: None },
+            OutputSpec::Spec(s) => s.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Compiler {
     pub command: String,
+    /// Flag that sets the .mod output dir, e.g. "-J" (gfortran) or "-module" (ifx).
+    /// Default: compile in the object dir and rely on the cwd.
+    #[serde(default)]
+    pub mod_flag: Option<String>,
+    /// Arguments that print preprocessed source to stdout, e.g. ["-E", "-cpp"].
+    #[serde(default)]
+    pub preprocess: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -80,6 +131,9 @@ pub struct Compare {
     pub abs_tol: f64,
     pub rel_tol: f64,
     pub ulp_tol: u64,
+    /// Scale abs_tol per output column: abs >= rel_tol * max|column|.
+    /// Avoids flagging 0 vs 1e-18 where the column is O(1).
+    pub auto_abs: bool,
     /// "f64" or "f32": precision used for ULP distance.
     pub precision: String,
     /// Regexes; matching lines are excluded.
@@ -92,6 +146,7 @@ impl Default for Compare {
             abs_tol: 0.0,
             rel_tol: 1e-10,
             ulp_tol: 0,
+            auto_abs: true,
             precision: "f64".into(),
             ignore: vec![],
         }
@@ -120,25 +175,42 @@ impl Default for Noise {
 pub struct Locate {
     /// ULP distance treated as "first difference" in traces.
     pub ulp_tol: u64,
-    /// Max trace records per run.
+    /// Max digest records per run.
     pub trace_limit: u64,
+    /// Full-value records written after the first digest mismatch.
+    pub window: u64,
+    /// Digest pass first (small trace), then full values from the first mismatch.
+    pub digest: bool,
+    /// Elements traced from assumed-size (*) arrays; 0 skips them.
+    pub assumed_size: usize,
+    /// MPI rank whose trace is compared.
+    pub rank: usize,
     /// Only instrument units matching these globs (case-insensitive).
     pub units: Vec<String>,
-    /// Skip file bisection.
+    /// Skip file search.
     pub skip_files: bool,
 }
 
 impl Default for Locate {
     fn default() -> Self {
-        Self { ulp_tol: 0, trace_limit: 2_000_000, units: vec![], skip_files: false }
+        Self {
+            ulp_tol: 0,
+            trace_limit: 20_000_000,
+            window: 200_000,
+            digest: true,
+            assumed_size: 1,
+            rank: 0,
+            units: vec![],
+            skip_files: false,
+        }
     }
 }
 
 fn d_run() -> String {
     "{exe}".into()
 }
-fn d_outputs() -> Vec<String> {
-    vec!["stdout".into()]
+fn d_outputs() -> Vec<OutputSpec> {
+    vec![OutputSpec::Name("stdout".into())]
 }
 fn d_timeout() -> u64 {
     600
@@ -174,6 +246,15 @@ impl Config {
         for n in &self.noise.builds {
             if self.index_of(n).is_none() {
                 bail!("noise.builds: unknown build {n}");
+            }
+        }
+        if self.project.build.is_some() && self.project.exe.is_none() {
+            bail!("project.exe is required with project.build");
+        }
+        for o in &self.project.outputs {
+            let f = o.spec().format.unwrap_or_default();
+            if !["", "text", "raw", "unformatted", "ncdump", "h5dump"].contains(&f.as_str()) {
+                bail!("unknown output format: {f}");
             }
         }
         for r in &self.compare.ignore {
@@ -215,6 +296,27 @@ impl Config {
 
     pub fn compiler_cmd(&self, name: &str) -> String {
         self.compilers.get(name).map(|c| c.command.clone()).unwrap_or_else(|| name.to_string())
+    }
+
+    pub fn mod_flag(&self, name: &str) -> Option<String> {
+        self.compilers.get(name).and_then(|c| c.mod_flag.clone())
+    }
+
+    pub fn preprocess_args(&self, name: &str) -> Vec<String> {
+        if let Some(p) = self.compilers.get(name).and_then(|c| c.preprocess.clone()) {
+            return p;
+        }
+        let cmd = self.compiler_cmd(name).to_ascii_lowercase();
+        let v: &[&str] = if cmd.contains("gfortran") {
+            &["-E", "-cpp"]
+        } else if cmd.contains("ifx") || cmd.contains("ifort") {
+            &["-E", "-fpp"]
+        } else if cmd.contains("nvfortran") || cmd.contains("pgf") {
+            &["-E", "-Mpreprocess"]
+        } else {
+            &["-E", "-cpp"]
+        };
+        v.iter().map(|s| s.to_string()).collect()
     }
 
     pub fn work_dir(&self) -> PathBuf {
@@ -277,6 +379,10 @@ sources = [SOURCES]
 run = "{exe}"
 outputs = ["stdout"]
 # inputs = ["input.dat"]
+# stdin = "input.dat"
+# external build system instead of direct compilation:
+# build = "make -B FC={fc} FFLAGS='{flags}'"
+# exe = "model"
 
 BUILDS
 [compare]

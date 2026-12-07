@@ -1,13 +1,10 @@
-//! Minimal Fortran source analysis and trace instrumentation.
-//! Handles fixed form (F77) and free form, COMMON blocks, INCLUDE and implicit typing.
+//! Fortran source analysis and trace instrumentation.
+//! Fixed form (F77) and free form, COMMON, INCLUDE, implicit typing, modules, derived types.
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-pub const TRACE_UNIT: u32 = 7431;
-const FMT_REAL: &str = "(A,*(1X,ES26.17E3))";
-const FMT_INT: &str = "(A,*(1X,I0))";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Form {
@@ -287,26 +284,30 @@ fn ident(s: &str) -> &str {
     &s[..n]
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ty {
     Int,
     Real,
-    Other,
+    Cplx,
+    Log,
+    Char,
+    Derived(String),
+    Class,
 }
 
 fn type_spec(s: &str) -> Option<(Ty, usize)> {
-    const T: [(&str, Ty); 8] = [
-        ("DOUBLEPRECISION", Ty::Real),
-        ("DOUBLECOMPLEX", Ty::Real),
-        ("INTEGER", Ty::Int),
-        ("REAL", Ty::Real),
-        ("COMPLEX", Ty::Real),
-        ("LOGICAL", Ty::Other),
-        ("CHARACTER", Ty::Other),
-        ("BYTE", Ty::Other),
+    const T: [(&str, u8); 8] = [
+        ("DOUBLEPRECISION", 1),
+        ("DOUBLECOMPLEX", 2),
+        ("INTEGER", 0),
+        ("REAL", 1),
+        ("COMPLEX", 2),
+        ("LOGICAL", 3),
+        ("CHARACTER", 4),
+        ("BYTE", 0),
     ];
     let b = s.as_bytes();
-    for (k, t) in T {
+    for (k, c) in T {
         if s.starts_with(k) {
             let mut n = k.len();
             if n < b.len() && b[n] == b'*' {
@@ -321,28 +322,121 @@ fn type_spec(s: &str) -> Option<(Ty, usize)> {
             } else if n < b.len() && b[n] == b'(' {
                 n = match_paren(s, n) + 1;
             }
-            return Some((t, n.min(s.len())));
+            let ty = match c {
+                0 => Ty::Int,
+                1 => Ty::Real,
+                2 => Ty::Cplx,
+                3 => Ty::Log,
+                _ => Ty::Char,
+            };
+            return Some((ty, n.min(s.len())));
         }
     }
     for k in ["TYPE(", "CLASS("] {
         if s.starts_with(k) {
-            return Some((Ty::Other, (match_paren(s, k.len() - 1) + 1).min(s.len())));
+            let close = match_paren(s, k.len() - 1);
+            let inner = &s[k.len()..close.max(k.len())];
+            let ty = if k == "TYPE(" { Ty::Derived(ident(inner).to_string()) } else { Ty::Class };
+            return Some((ty, (close + 1).min(s.len())));
         }
     }
     None
 }
 
-// ---------- program units ----------
+// ---------- declarations ----------
 
 #[derive(Debug, Default, Clone)]
-struct Decl {
+pub struct Decl {
     ty: Option<Ty>,
     dims: Option<String>,
     intent_out: bool,
-    skip: bool,
+    alloc: bool,
+    pointer: bool,
+    optional: bool,
     external: bool,
     param: bool,
 }
+
+struct Entity {
+    name: String,
+    decl: Decl,
+    init: Option<String>,
+}
+
+fn parse_entity(e: &str) -> (String, Option<String>, Option<String>) {
+    let name = ident(e).to_string();
+    let mut rest = &e[name.len()..];
+    let mut dims = None;
+    if rest.starts_with('(') {
+        let c = match_paren(rest, 0);
+        dims = Some(rest[1..c].to_string());
+        rest = &rest[c + 1..];
+    }
+    let init = rest.find('=').map(|p| rest[p + 1..].trim_start_matches('>').to_string());
+    (name, dims, init)
+}
+
+/// Parse a type declaration statement into entities.
+fn parse_typedecl(ns: &str) -> Option<Vec<Entity>> {
+    let (ty, n) = type_spec(ns)?;
+    let rest = &ns[n..];
+    let (attrs, ents) = if let Some(r) = rest.strip_prefix(',') {
+        match r.find("::") {
+            Some(p) => (&r[..p], &r[p + 2..]),
+            None => (r, ""),
+        }
+    } else {
+        ("", rest.strip_prefix("::").unwrap_or(rest))
+    };
+    let mut base = Decl { ty: Some(ty), ..Default::default() };
+    for a in split_top(attrs, b',') {
+        if let Some(d) = a.strip_prefix("DIMENSION(") {
+            base.dims = Some(d[..d.len().saturating_sub(1)].to_string());
+        } else if a == "INTENT(OUT)" {
+            base.intent_out = true;
+        } else if a == "ALLOCATABLE" {
+            base.alloc = true;
+        } else if a == "POINTER" {
+            base.pointer = true;
+        } else if a == "OPTIONAL" {
+            base.optional = true;
+        } else if a == "PARAMETER" {
+            base.param = true;
+        } else if a == "EXTERNAL" {
+            base.external = true;
+        }
+    }
+    let mut out = Vec::new();
+    for e in split_top(ents, b',') {
+        let (name, dims, init) = parse_entity(e);
+        if name.is_empty() {
+            continue;
+        }
+        let mut d = base.clone();
+        if dims.is_some() {
+            d.dims = dims;
+        }
+        out.push(Entity { name, decl: d, init });
+    }
+    Some(out)
+}
+
+fn merge(dst: &mut Decl, src: &Decl) {
+    if src.ty.is_some() {
+        dst.ty = src.ty.clone();
+    }
+    if src.dims.is_some() {
+        dst.dims = src.dims.clone();
+    }
+    dst.intent_out |= src.intent_out;
+    dst.alloc |= src.alloc;
+    dst.pointer |= src.pointer;
+    dst.optional |= src.optional;
+    dst.external |= src.external;
+    dst.param |= src.param;
+}
+
+// ---------- program units ----------
 
 #[derive(Debug, Clone, PartialEq)]
 enum Kind {
@@ -359,8 +453,19 @@ enum Ret {
     If { cond: String, alt: String },
 }
 
+#[derive(Debug, Clone)]
+struct UseStmt {
+    module: String,
+    only: bool,
+    map: Vec<(String, String)>,
+}
+
+type TypeDefs = HashMap<String, (Option<String>, Vec<(String, Decl)>)>;
+
 #[derive(Debug)]
 struct Unit {
+    id: usize,
+    parent: Option<usize>,
     kind: Kind,
     name: String,
     args: Vec<String>,
@@ -368,29 +473,32 @@ struct Unit {
     header_ty: Option<Ty>,
     pure_: bool,
     header: Option<usize>,
+    anchor: Option<usize>,
+    implicit_seen: bool,
     first_exec: Option<usize>,
     contains: Option<usize>,
     end: Option<usize>,
     returns: Vec<(usize, Ret)>,
+    entries: Vec<(usize, String, Vec<String>)>,
     decls: HashMap<String, Decl>,
-    implicit: [Option<Ty>; 26],
+    implicit: Vec<Option<Ty>>,
     commons: Vec<(String, String)>,
     params: HashMap<String, i64>,
+    uses: Vec<UseStmt>,
     in_spec: bool,
     func_like: HashSet<String>,
+    idents: HashSet<String>,
 }
 
-fn default_implicit() -> [Option<Ty>; 26] {
-    let mut a = [Some(Ty::Real); 26];
-    for c in b'I'..=b'N' {
-        a[(c - b'A') as usize] = Some(Ty::Int);
-    }
-    a
+fn default_implicit() -> Vec<Option<Ty>> {
+    (b'A'..=b'Z').map(|c| Some(if (b'I'..=b'N').contains(&c) { Ty::Int } else { Ty::Real })).collect()
 }
 
 impl Unit {
-    fn new(kind: Kind, name: String, header: Option<usize>) -> Self {
+    fn new(id: usize, parent: Option<usize>, kind: Kind, name: String, header: Option<usize>) -> Self {
         Unit {
+            id,
+            parent,
             kind,
             name,
             args: vec![],
@@ -398,16 +506,21 @@ impl Unit {
             header_ty: None,
             pure_: false,
             header,
+            anchor: header,
+            implicit_seen: false,
             first_exec: None,
             contains: None,
             end: None,
             returns: vec![],
+            entries: vec![],
             decls: HashMap::new(),
             implicit: default_implicit(),
             commons: vec![],
             params: HashMap::new(),
+            uses: vec![],
             in_spec: true,
             func_like: HashSet::new(),
+            idents: HashSet::new(),
         }
     }
 
@@ -416,12 +529,12 @@ impl Unit {
     }
 
     fn ty_of(&self, n: &str) -> Option<Ty> {
-        if let Some(t) = self.decls.get(n).and_then(|d| d.ty) {
+        if let Some(t) = self.decls.get(n).and_then(|d| d.ty.clone()) {
             return Some(t);
         }
         let c = n.bytes().next()?;
         if c.is_ascii_uppercase() {
-            self.implicit[(c - b'A') as usize]
+            self.implicit[(c - b'A') as usize].clone()
         } else {
             None
         }
@@ -429,6 +542,10 @@ impl Unit {
 
     fn has_dims(&self, n: &str) -> bool {
         self.decls.get(n).map_or(false, |d| d.dims.is_some())
+    }
+
+    fn knows(&self, n: &str) -> bool {
+        self.decls.contains_key(n) || self.args.iter().any(|a| a == n) || self.commons.iter().any(|c| c.1 == n)
     }
 }
 
@@ -439,6 +556,19 @@ struct Header {
     result: Option<String>,
     ty: Option<Ty>,
     pure_: bool,
+}
+
+fn parse_args(after: &str) -> (Vec<String>, usize) {
+    if !after.starts_with('(') {
+        return (vec![], 0);
+    }
+    let close = match_paren(after, 0);
+    let args = split_top(&after[1..close], b',')
+        .into_iter()
+        .map(|a| a.to_string())
+        .filter(|a| !a.is_empty())
+        .collect();
+    (args, close + 1)
 }
 
 fn parse_header(ns: &str) -> Option<Header> {
@@ -506,22 +636,12 @@ fn parse_header(ns: &str) -> Option<Header> {
         return None;
     }
     let after = &rest[name.len()..];
-    let mut args = vec![];
-    let mut result = None;
-    if after.starts_with('(') {
-        let close = match_paren(after, 0);
-        args = split_top(&after[1..close], b',')
-            .into_iter()
-            .map(|a| a.to_string())
-            .filter(|a| !a.is_empty())
-            .collect();
-        let tail = &after[close + 1..];
-        if let Some(p) = tail.find("RESULT(") {
-            result = Some(ident(&tail[p + 7..]).to_string());
-        }
-    } else if kind == Kind::Func {
+    if kind == Kind::Func && !after.starts_with('(') {
         return None;
     }
+    let (args, used) = parse_args(after);
+    let tail = &after[used..];
+    let result = tail.find("RESULT(").map(|p| ident(&tail[p + 7..]).to_string());
     Some(Header { kind, name: name.to_string(), args, result, ty, pure_ })
 }
 
@@ -545,10 +665,17 @@ fn is_iface_start(ns: &str) -> bool {
 }
 
 fn is_type_def(ns: &str) -> bool {
-    ns.starts_with("TYPE")
-        && !ns.starts_with("TYPE(")
-        && !ns.starts_with("TYPEIS")
-        && !has_top_eq(ns)
+    ns.starts_with("TYPE") && !ns.starts_with("TYPE(") && !ns.starts_with("TYPEIS") && !has_top_eq(ns)
+}
+
+fn type_def_head(ns: &str) -> (String, Option<String>) {
+    let r = &ns[4..];
+    let name = match r.find("::") {
+        Some(p) => ident(&r[p + 2..]),
+        None => ident(r.trim_start_matches(',')),
+    };
+    let ext = r.find("EXTENDS(").map(|p| ident(&r[p + 8..]).to_string());
+    (name.to_string(), ext)
 }
 
 const SPEC_KW: &[&str] = &[
@@ -575,10 +702,7 @@ fn classify(ns: &str, u: &Unit) -> Class {
         let name = ident(ns);
         if !name.is_empty() && ns[name.len()..].starts_with('(') {
             let close = match_paren(ns, name.len());
-            if ns[close + 1..].starts_with('=')
-                && !u.has_dims(name)
-                && !u.args.iter().any(|a| a == name)
-            {
+            if ns[close + 1..].starts_with('=') && !u.has_dims(name) && !u.args.iter().any(|a| a == name) {
                 return Class::StmtFunc;
             }
         }
@@ -593,19 +717,6 @@ fn classify(ns: &str, u: &Unit) -> Class {
     Class::Exec
 }
 
-fn parse_entity(e: &str) -> (String, Option<String>, Option<String>) {
-    let name = ident(e).to_string();
-    let mut rest = &e[name.len()..];
-    let mut dims = None;
-    if rest.starts_with('(') {
-        let c = match_paren(rest, 0);
-        dims = Some(rest[1..c].to_string());
-        rest = &rest[c + 1..];
-    }
-    let init = rest.find('=').map(|p| rest[p + 1..].trim_start_matches('>').to_string());
-    (name, dims, init)
-}
-
 fn names_after(rest: &str) -> Vec<String> {
     let rest = rest.strip_prefix("::").unwrap_or(rest);
     split_top(rest, b',').into_iter().map(|e| ident(e).to_string()).filter(|n| !n.is_empty()).collect()
@@ -618,11 +729,42 @@ struct Ctx<'a> {
     depth: usize,
 }
 
-fn apply_spec(u: &mut Unit, ns: &str, ctx: &Ctx) {
+fn parse_use(ns: &str) -> Option<UseStmt> {
+    let r = ns.strip_prefix("USE")?;
+    if r.starts_with(",INTRINSIC") {
+        return None;
+    }
+    let r = r.strip_prefix(",NON_INTRINSIC").unwrap_or(r);
+    let r = r.strip_prefix("::").unwrap_or(r);
+    let module = ident(r).to_string();
+    if module.is_empty() {
+        return None;
+    }
+    let rest = &r[module.len()..];
+    let (only, list) = if let Some(l) = rest.strip_prefix(",ONLY:") {
+        (true, l)
+    } else {
+        (false, rest.strip_prefix(',').unwrap_or(""))
+    };
+    let mut map = Vec::new();
+    for item in split_top(list, b',') {
+        if item.starts_with("OPERATOR(") || item.starts_with("ASSIGNMENT(") || item.is_empty() {
+            continue;
+        }
+        match item.split_once("=>") {
+            Some((l, r)) => map.push((l.to_string(), r.to_string())),
+            None => map.push((item.to_string(), item.to_string())),
+        }
+    }
+    Some(UseStmt { module, only, map })
+}
+
+/// Apply a specification statement. Returns true if it contained IMPLICIT.
+fn apply_spec(u: &mut Unit, ns: &str, ctx: &Ctx) -> bool {
     if let Some(rest) = ns.strip_prefix("IMPLICIT") {
         if rest.starts_with("NONE") {
-            u.implicit = [None; 26];
-            return;
+            u.implicit = vec![None; 26];
+            return true;
         }
         for item in split_top(rest, b',') {
             if !item.ends_with(')') {
@@ -652,60 +794,27 @@ fn apply_spec(u: &mut Unit, ns: &str, ctx: &Ctx) {
                 }
                 let (a, z) = (r[0], *r.last().unwrap());
                 for c in a..=z {
-                    u.implicit[(c - b'A') as usize] = ty;
+                    u.implicit[(c - b'A') as usize] = ty.clone();
                 }
             }
         }
-        return;
+        return true;
     }
-    if let Some((ty, n)) = type_spec(ns) {
-        let rest = &ns[n..];
-        let (attrs, ents) = if let Some(r) = rest.strip_prefix(',') {
-            match r.find("::") {
-                Some(p) => (&r[..p], &r[p + 2..]),
-                None => (r, ""),
-            }
-        } else {
-            ("", rest.strip_prefix("::").unwrap_or(rest))
-        };
-        let mut adims = None;
-        let (mut out, mut skip, mut param, mut ext) = (false, false, false, false);
-        for a in split_top(attrs, b',') {
-            if let Some(d) = a.strip_prefix("DIMENSION(") {
-                adims = Some(d[..d.len().saturating_sub(1)].to_string());
-            } else if a == "INTENT(OUT)" {
-                out = true;
-            } else if a == "ALLOCATABLE" || a == "POINTER" || a == "OPTIONAL" {
-                skip = true;
-            } else if a == "PARAMETER" {
-                param = true;
-            } else if a == "EXTERNAL" {
-                ext = true;
-            }
-        }
-        for e in split_top(ents, b',') {
-            let (name, dims, init) = parse_entity(e);
-            if name.is_empty() {
-                continue;
-            }
-            if param {
-                if let Some(v) = init.as_deref().and_then(|v| v.parse::<i64>().ok()) {
-                    u.params.insert(name.clone(), v);
+    if let Some(us) = parse_use(ns) {
+        u.uses.push(us);
+        return false;
+    }
+    if let Some(ents) = parse_typedecl(ns) {
+        for e in ents {
+            if e.decl.param {
+                if let Some(v) = e.init.as_deref().and_then(|v| v.parse::<i64>().ok()) {
+                    u.params.insert(e.name.clone(), v);
                 }
             }
-            let d = u.decl(&name);
-            d.ty = Some(ty);
-            if dims.is_some() {
-                d.dims = dims;
-            } else if adims.is_some() {
-                d.dims = adims.clone();
-            }
-            d.intent_out |= out;
-            d.skip |= skip;
-            d.param |= param;
-            d.external |= ext;
+            let d = u.decl(&e.name);
+            merge(d, &e.decl);
         }
-        return;
+        return false;
     }
     if let Some(rest) = ns.strip_prefix("DIMENSION") {
         let rest = rest.strip_prefix("::").unwrap_or(rest);
@@ -715,7 +824,7 @@ fn apply_spec(u: &mut Unit, ns: &str, ctx: &Ctx) {
                 u.decl(&name).dims = dims;
             }
         }
-        return;
+        return false;
     }
     if let Some(rest) = ns.strip_prefix("COMMON") {
         let b = rest.as_bytes();
@@ -728,7 +837,6 @@ fn apply_spec(u: &mut Unit, ns: &str, ctx: &Ctx) {
                 i = j + 1;
                 continue;
             }
-            // segment until next top-level '/'
             let mut depth = 0;
             let mut j = i;
             while j < b.len() {
@@ -752,7 +860,7 @@ fn apply_spec(u: &mut Unit, ns: &str, ctx: &Ctx) {
             }
             i = j;
         }
-        return;
+        return false;
     }
     if let Some(rest) = ns.strip_prefix("PARAMETER(") {
         let inner = &rest[..rest.len().saturating_sub(1)];
@@ -765,13 +873,13 @@ fn apply_spec(u: &mut Unit, ns: &str, ctx: &Ctx) {
                 u.decl(&name).param = true;
             }
         }
-        return;
+        return false;
     }
     if let Some(rest) = ns.strip_prefix("EXTERNAL") {
         for n in names_after(rest) {
             u.decl(&n).external = true;
         }
-        return;
+        return false;
     }
     if let Some(rest) = ns.strip_prefix("INTENT(") {
         let c = rest.find(')').unwrap_or(0);
@@ -779,24 +887,35 @@ fn apply_spec(u: &mut Unit, ns: &str, ctx: &Ctx) {
         for n in names_after(&rest[c + 1..]) {
             u.decl(&n).intent_out |= out;
         }
-        return;
+        return false;
     }
     for kw in ["ALLOCATABLE", "POINTER", "OPTIONAL"] {
         if let Some(rest) = ns.strip_prefix(kw) {
-            for n in names_after(rest) {
-                u.decl(&n).skip = true;
+            for e in split_top(rest.strip_prefix("::").unwrap_or(rest), b',') {
+                let (n, dims, _) = parse_entity(e);
+                if n.is_empty() {
+                    continue;
+                }
+                let d = u.decl(&n);
+                match kw {
+                    "ALLOCATABLE" => d.alloc = true,
+                    "POINTER" => d.pointer = true,
+                    _ => d.optional = true,
+                }
+                if dims.is_some() {
+                    d.dims = dims;
+                }
             }
-            return;
+            return false;
         }
     }
     if let Some(rest) = ns.strip_prefix("INCLUDE") {
         let q = rest.chars().next().unwrap_or('\'');
         let name: String = rest.chars().skip(1).take_while(|&c| c != q).collect();
         if ctx.depth > 8 || name.is_empty() {
-            return;
+            return false;
         }
-        let cands = std::iter::once(ctx.dir.join(&name))
-            .chain(ctx.incdirs.iter().map(|d| d.join(&name)));
+        let cands = std::iter::once(ctx.dir.join(&name)).chain(ctx.incdirs.iter().map(|d| d.join(&name)));
         for p in cands {
             if let Ok(text) = std::fs::read(&p) {
                 let text = String::from_utf8_lossy(&text);
@@ -813,15 +932,17 @@ fn apply_spec(u: &mut Unit, ns: &str, ctx: &Ctx) {
                     form,
                     depth: ctx.depth + 1,
                 };
+                let mut imp = false;
                 for st in statements(&lines, form) {
                     if let Class::Spec = classify(&st.ns, u) {
-                        apply_spec(u, &st.ns, &sub);
+                        imp |= apply_spec(u, &st.ns, &sub);
                     }
                 }
-                return;
+                return imp;
             }
         }
     }
+    false
 }
 
 fn scan_exec(u: &mut Unit, si: usize, ns: &str) {
@@ -838,9 +959,15 @@ fn scan_exec(u: &mut Unit, si: usize, ns: &str) {
                     u.returns.push((si, Ret::If { cond: ns[3..c].to_string(), alt: r.to_string() }));
                 }
             }
+        } else if let Some(r) = ns.strip_prefix("ENTRY") {
+            let name = ident(r);
+            if !name.is_empty() {
+                let (args, _) = parse_args(&r[name.len()..]);
+                u.entries.push((si, name.to_string(), args));
+            }
+            return;
         }
     }
-    // identifiers used with call syntax
     let b = ns.as_bytes();
     let mut q: Option<u8> = None;
     let mut i = 0;
@@ -858,11 +985,16 @@ fn scan_exec(u: &mut Unit, si: usize, ns: &str) {
             i += 1;
             continue;
         }
-        if c.is_ascii_alphabetic() && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_')) {
+        let prev_ok = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_' || b[i - 1] == b'.');
+        if c.is_ascii_alphabetic() && prev_ok {
             let id = ident(&ns[i..]);
             let end = i + id.len();
-            if end < b.len() && b[end] == b'(' {
-                u.func_like.insert(id.to_string());
+            // skip operators like .AND. and kind suffixes
+            if !(end < b.len() && b[end] == b'.' && i > 0 && b[i - 1] == b'.') {
+                u.idents.insert(id.to_string());
+                if end < b.len() && b[end] == b'(' {
+                    u.func_like.insert(id.to_string());
+                }
             }
             i = end;
             continue;
@@ -874,17 +1006,36 @@ fn scan_exec(u: &mut Unit, si: usize, ns: &str) {
     }
 }
 
-fn analyze(lines: &[String], form: Form, ctx: &Ctx) -> (Vec<Stmt>, Vec<Unit>) {
+struct Analysis {
+    stmts: Vec<Stmt>,
+    units: Vec<Unit>,
+    types: TypeDefs,
+}
+
+fn analyze(lines: &[String], form: Form, ctx: &Ctx) -> Analysis {
     let stmts = statements(lines, form);
     let mut stack: Vec<Unit> = Vec::new();
     let mut done: Vec<Unit> = Vec::new();
+    let mut types: TypeDefs = HashMap::new();
     let mut iface = 0usize;
-    let mut in_type = false;
+    let mut in_type: Option<(String, Option<String>, Vec<(String, Decl)>, bool)> = None;
+    let mut next_id = 0;
     for (si, st) in stmts.iter().enumerate() {
         let ns = st.ns.as_str();
-        if in_type {
+        if let Some(t) = in_type.as_mut() {
             if ns.starts_with("ENDTYPE") {
-                in_type = false;
+                let (n, ext, comps, _) = in_type.take().unwrap();
+                types.insert(n, (ext, comps));
+            } else if ns == "CONTAINS" {
+                t.3 = true;
+            } else if !t.3 {
+                if let Some(ents) = parse_typedecl(ns) {
+                    for e in ents {
+                        if !e.decl.param {
+                            t.2.push((e.name, e.decl));
+                        }
+                    }
+                }
             }
             continue;
         }
@@ -897,7 +1048,9 @@ fn analyze(lines: &[String], form: Form, ctx: &Ctx) -> (Vec<Stmt>, Vec<Unit>) {
             continue;
         }
         if let Some(h) = parse_header(ns) {
-            let mut u = Unit::new(h.kind, h.name, Some(si));
+            let parent = stack.last().map(|p| p.id);
+            let mut u = Unit::new(next_id, parent, h.kind, h.name, Some(si));
+            next_id += 1;
             u.args = h.args;
             u.result = h.result;
             u.header_ty = h.ty;
@@ -913,7 +1066,8 @@ fn analyze(lines: &[String], form: Form, ctx: &Ctx) -> (Vec<Stmt>, Vec<Unit>) {
             continue;
         }
         if stack.is_empty() {
-            stack.push(Unit::new(Kind::Program, "MAIN".into(), None));
+            stack.push(Unit::new(next_id, None, Kind::Program, "MAIN".into(), None));
+            next_id += 1;
         }
         let u = stack.last_mut().unwrap();
         if ns == "CONTAINS" {
@@ -930,12 +1084,20 @@ fn analyze(lines: &[String], form: Form, ctx: &Ctx) -> (Vec<Stmt>, Vec<Unit>) {
         }
         if u.in_spec {
             if is_type_def(ns) {
-                in_type = true;
+                let (n, ext) = type_def_head(ns);
+                in_type = Some((n, ext, vec![], false));
                 continue;
             }
             match classify(ns, u) {
                 Class::Spec => {
-                    apply_spec(u, ns, ctx);
+                    let is_use = ns.starts_with("USE") || ns.starts_with("IMPORT");
+                    let imp = apply_spec(u, ns, ctx);
+                    if imp {
+                        u.implicit_seen = true;
+                        u.anchor = Some(si);
+                    } else if is_use && !u.implicit_seen {
+                        u.anchor = Some(si);
+                    }
                     continue;
                 }
                 Class::Neutral | Class::StmtFunc => continue,
@@ -950,8 +1112,60 @@ fn analyze(lines: &[String], form: Form, ctx: &Ctx) -> (Vec<Stmt>, Vec<Unit>) {
         }
         scan_exec(u, si, ns);
     }
-    // unterminated units are ignored
-    (stmts, done)
+    Analysis { stmts, units: done, types }
+}
+
+// ---------- globals (modules, derived types) ----------
+
+#[derive(Debug, Default)]
+pub struct Globals {
+    types: TypeDefs,
+    /// module -> variables (type resolved)
+    modules: HashMap<String, Vec<(String, Decl)>>,
+    params: HashMap<String, i64>,
+}
+
+fn read_lines(p: &Path) -> Vec<String> {
+    let raw = std::fs::read(p).unwrap_or_default();
+    String::from_utf8_lossy(&raw).lines().map(str::to_string).collect()
+}
+
+pub fn scan_globals(files: &[PathBuf], incdirs: &[PathBuf]) -> Globals {
+    let mut g = Globals::default();
+    for f in files {
+        let ctx = Ctx {
+            dir: f.parent().map(Path::to_path_buf).unwrap_or_default(),
+            incdirs,
+            form: form_of(f),
+            depth: 0,
+        };
+        let a = analyze(&read_lines(f), form_of(f), &ctx);
+        g.types.extend(a.types);
+        for u in a.units {
+            if u.kind != Kind::Module {
+                continue;
+            }
+            g.params.extend(u.params.iter().map(|(k, v)| (k.clone(), *v)));
+            g.modules.insert(u.name.clone(), module_vars(&u));
+        }
+    }
+    g
+}
+
+fn module_vars(u: &Unit) -> Vec<(String, Decl)> {
+    let mut vars = Vec::new();
+    for (n, d) in &u.decls {
+        if d.param || d.external {
+            continue;
+        }
+        let mut d = d.clone();
+        d.ty = u.ty_of(n);
+        if d.ty.is_some() {
+            vars.push((n.clone(), d));
+        }
+    }
+    vars.sort_by(|a, b| a.0.cmp(&b.0));
+    vars
 }
 
 // ---------- instrumentation ----------
@@ -960,7 +1174,9 @@ fn analyze(lines: &[String], form: Form, ctx: &Ctx) -> (Vec<Stmt>, Vec<Unit>) {
 struct TVar {
     label: String,
     expr: String,
-    ty: Ty,
+    code: u8,
+    array: bool,
+    guards: Vec<String>,
     dims: Option<String>,
 }
 
@@ -994,56 +1210,209 @@ fn const_dims(d: &str, params: &HashMap<String, i64>) -> Option<Vec<(i64, i64)>>
         .collect()
 }
 
-fn traced(u: &Unit) -> (Vec<TVar>, Vec<TVar>) {
-    let mut entry = Vec::new();
-    let mut exit = Vec::new();
-    let ok = |n: &str| -> Option<(Ty, Option<String>)> {
-        let d = u.decls.get(n).cloned().unwrap_or_default();
-        if d.external || d.skip || d.param {
-            return None;
-        }
-        let ty = u.ty_of(n)?;
-        if ty == Ty::Other {
-            return None;
-        }
-        if d.dims.is_none() && u.func_like.contains(n) {
-            return None;
-        }
-        if d.dims.as_deref().map_or(false, assumed_size) {
-            return None;
-        }
-        Some((ty, d.dims))
+fn slice(expr: &str, dims: &str, n: usize) -> String {
+    let parts = split_top(dims, b',');
+    let last = parts.last().copied().unwrap_or("*");
+    let lo = match split_top(last, b':').as_slice() {
+        [lo, _] => lo.to_string(),
+        _ => "1".into(),
     };
-    for a in &u.args {
+    let mut v: Vec<String> = parts[..parts.len() - 1].iter().map(|_| ":".to_string()).collect();
+    v.push(format!("{lo}:({lo})+{}", n.saturating_sub(1)));
+    format!("{expr}({})", v.join(","))
+}
+
+pub struct Opts {
+    pub assumed_size: usize,
+    /// Append the runtime routine to this file.
+    pub runtime: bool,
+}
+
+struct Ex<'a> {
+    types: &'a TypeDefs,
+    assumed: usize,
+}
+
+impl Ex<'_> {
+    fn comps(&self, t: &str, depth: usize) -> Vec<(String, Decl)> {
+        let Some((ext, own)) = self.types.get(t) else { return vec![] };
+        let mut v = match ext {
+            Some(p) if depth < 4 => self.comps(p, depth + 1),
+            _ => vec![],
+        };
+        v.extend(own.iter().cloned());
+        v
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn expand(
+        &self,
+        label: String,
+        expr: String,
+        d: &Decl,
+        ty: &Ty,
+        guards: &[String],
+        parent_array: Option<Option<String>>,
+        depth: usize,
+        out: &mut Vec<TVar>,
+    ) {
+        let mut g = guards.to_vec();
+        if d.optional {
+            g.push(format!("PRESENT({expr})"));
+        }
+        if d.alloc {
+            g.push(format!("ALLOCATED({expr})"));
+        } else if d.pointer {
+            g.push(format!("ASSOCIATED({expr})"));
+        }
+        let mut e = expr;
+        let mut dims = d.dims.clone();
+        if let Some(dd) = &d.dims {
+            if assumed_size(dd) {
+                if self.assumed == 0 {
+                    return;
+                }
+                e = slice(&e, dd, self.assumed);
+                dims = None;
+            }
+        }
+        let array = parent_array.is_some() || d.dims.is_some();
+        let shown = match &parent_array {
+            Some(pd) => pd.clone(),
+            None => dims,
+        };
+        let push = |out: &mut Vec<TVar>, expr: String, code: u8| {
+            out.push(TVar { label: label.clone(), expr, code, array, guards: g.clone(), dims: shown.clone() })
+        };
+        match ty {
+            Ty::Int => push(out, e, 2),
+            Ty::Real => push(out, e, 1),
+            Ty::Cplx => push(out, e, 3),
+            Ty::Log => push(out, format!("MERGE(1,0,{e})"), 4),
+            Ty::Derived(t) => {
+                if depth >= 2 {
+                    return;
+                }
+                for (cn, cd) in self.comps(t, 0) {
+                    if array && (cd.dims.is_some() || cd.alloc || cd.pointer) {
+                        continue;
+                    }
+                    let Some(cty) = cd.ty.clone() else { continue };
+                    self.expand(
+                        format!("{label}%{cn}"),
+                        format!("{e}%{cn}"),
+                        &cd,
+                        &cty,
+                        &g,
+                        if array { Some(shown.clone()) } else { None },
+                        depth + 1,
+                        out,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+struct Cand {
+    label: String,
+    name: String,
+    decl: Decl,
+    ty: Ty,
+    entry: bool,
+}
+
+fn candidates(u: &Unit, args: &[String], all: &HashMap<usize, &Unit>, g: &Globals, unit_names: &HashSet<String>) -> Vec<Cand> {
+    let mut out: Vec<Cand> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut add = |out: &mut Vec<Cand>, label: String, name: &str, d: Decl, ty: Option<Ty>, entry: bool| {
+        let Some(ty) = ty else { return };
+        if d.external || d.param || !seen.insert(name.to_string()) {
+            return;
+        }
+        out.push(Cand { label, name: name.to_string(), decl: d, ty, entry });
+    };
+    for a in args {
         if a == "*" {
             continue;
         }
-        if let Some((ty, dims)) = ok(a) {
-            let v = TVar { label: a.clone(), expr: a.clone(), ty, dims };
-            if !u.decls.get(a).map_or(false, |d| d.intent_out) {
-                entry.push(v.clone());
-            }
-            exit.push(v);
-        }
-    }
-    for (blk, n) in &u.commons {
-        if u.args.contains(n) {
+        let d = u.decls.get(a).cloned().unwrap_or_default();
+        if d.dims.is_none() && u.func_like.contains(a) {
             continue;
         }
-        if let Some((ty, dims)) = ok(n) {
-            let v = TVar { label: format!("/{blk}/{n}"), expr: n.clone(), ty, dims };
-            entry.push(v.clone());
-            exit.push(v);
+        let entry = !d.intent_out;
+        add(&mut out, a.clone(), a, d, u.ty_of(a), entry);
+    }
+    for (blk, n) in &u.commons {
+        let d = u.decls.get(n).cloned().unwrap_or_default();
+        add(&mut out, format!("/{blk}/{n}"), n, d, u.ty_of(n), true);
+    }
+    let usable = |n: &str| u.idents.contains(n) && !u.knows(n) && !unit_names.contains(n);
+    // host association (internal procedure)
+    let parent = u.parent.and_then(|p| all.get(&p)).copied();
+    let mut modules: Vec<UseStmt> = u.uses.clone();
+    if let Some(p) = parent {
+        if p.kind == Kind::Module {
+            modules.push(UseStmt { module: p.name.clone(), only: false, map: vec![] });
+        } else {
+            let mut names: Vec<&String> = p.decls.keys().chain(p.args.iter()).chain(p.commons.iter().map(|c| &c.1)).collect();
+            names.sort();
+            names.dedup();
+            for n in names {
+                if usable(n) && !(p.func_like.contains(n) && !p.has_dims(n)) && *n != p.name {
+                    let d = p.decls.get(n).cloned().unwrap_or_default();
+                    add(&mut out, format!("^{n}"), n, d, p.ty_of(n), true);
+                }
+            }
+            modules.extend(p.uses.iter().cloned());
+            if let Some(gp) = p.parent.and_then(|q| all.get(&q)) {
+                if gp.kind == Kind::Module {
+                    modules.push(UseStmt { module: gp.name.clone(), only: false, map: vec![] });
+                }
+            }
         }
+    }
+    for us in &modules {
+        let Some(vars) = g.modules.get(&us.module) else { continue };
+        let mut pairs: Vec<(String, String)> = us.map.clone();
+        if !us.only {
+            let renamed: HashSet<&String> = us.map.iter().map(|p| &p.1).collect();
+            for (n, _) in vars {
+                if !renamed.contains(n) {
+                    pairs.push((n.clone(), n.clone()));
+                }
+            }
+        }
+        for (local, remote) in pairs {
+            if !usable(&local) {
+                continue;
+            }
+            if let Some((_, d)) = vars.iter().find(|(n, _)| *n == remote) {
+                add(&mut out, format!("{}::{remote}", us.module), &local, d.clone(), d.ty.clone(), true);
+            }
+        }
+    }
+    out
+}
+
+fn traced(u: &Unit, args: &[String], all: &HashMap<usize, &Unit>, g: &Globals, ex: &Ex, unit_names: &HashSet<String>) -> (Vec<TVar>, Vec<TVar>) {
+    let mut entry = Vec::new();
+    let mut exit = Vec::new();
+    for c in candidates(u, args, all, g, unit_names) {
+        let mut v = Vec::new();
+        ex.expand(c.label, c.name, &c.decl, &c.ty, &[], None, 0, &mut v);
+        if c.entry {
+            entry.extend(v.iter().cloned());
+        }
+        exit.extend(v);
     }
     if u.kind == Kind::Func {
         let r = u.result.clone().unwrap_or_else(|| u.name.clone());
         let d = u.decls.get(&r).cloned().unwrap_or_default();
-        let ty = d.ty.or(u.header_ty).or_else(|| u.ty_of(&r));
-        if let Some(ty) = ty.filter(|t| *t != Ty::Other) {
-            if !d.skip {
-                exit.push(TVar { label: format!("={r}"), expr: r, ty, dims: d.dims });
-            }
+        let ty = d.ty.clone().or(u.header_ty.clone()).or_else(|| u.ty_of(&r));
+        if let Some(ty) = ty {
+            ex.expand(format!("={r}"), r, &d, &ty, &[], None, 0, &mut exit);
         }
     }
     (entry, exit)
@@ -1082,12 +1451,38 @@ pub fn emit(form: Form, label: Option<&str>, text: &str) -> Vec<String> {
 }
 
 fn trace_block(form: Form, unit: &str, tag: char, vars: &[TVar]) -> Vec<String> {
-    let mut v = emit(form, None, &format!("IF(ZURE_B('{unit}','{tag}'))THEN"));
+    let mut v = emit(form, None, &format!("CALL ZZRTB('{unit}','{tag}')"));
+    if vars.is_empty() {
+        return v;
+    }
+    v.extend(emit(form, None, "IF(ZZRTON.GT.0)THEN"));
     for t in vars {
-        let fmt = if t.ty == Ty::Int { FMT_INT } else { FMT_REAL };
-        v.extend(emit(form, None, &format!("WRITE({TRACE_UNIT},'{fmt}')'{}',{}", t.label, t.expr)));
+        for g in &t.guards {
+            v.extend(emit(form, None, &format!("IF({g})THEN")));
+        }
+        let e = &t.expr;
+        let n = if t.array { format!("SIZE({e})") } else { "1".into() };
+        let head = format!("WRITE(ZZRTLU){},'{}',{},{n}", t.label.len(), t.label, t.code);
+        v.extend(emit(form, None, "IF(ZZRTON.EQ.2)THEN"));
+        v.extend(emit(form, None, &format!("{head},STORAGE_SIZE({e})/8,{e}")));
+        v.extend(emit(form, None, "ELSE"));
+        // array constructor: contiguous copy (TRANSFER on strided sections is unreliable)
+        let de = if t.array { format!("(/{e}/)") } else { e.clone() };
+        v.extend(emit(form, None, &format!("{head},IPARITY(TRANSFER({de},(/0/)))")));
+        v.extend(emit(form, None, "ENDIF"));
+        for _ in &t.guards {
+            v.extend(emit(form, None, "ENDIF"));
+        }
     }
     v.extend(emit(form, None, "ENDIF"));
+    v
+}
+
+fn rt_decls(form: Form) -> Vec<String> {
+    let mut v = emit(form, None, "INTEGER ZZRTON,ZZRTLU");
+    v.extend(emit(form, None, "COMMON /ZZRT/ ZZRTON,ZZRTLU"));
+    v.push("!$OMP THREADPRIVATE(/ZZRT/)".into());
+    v.extend(emit(form, None, "EXTERNAL ZZRTB"));
     v
 }
 
@@ -1108,54 +1503,118 @@ fn strip_label(form: Form, line: &str) -> String {
     }
 }
 
+fn is_directive(line: &str) -> bool {
+    let t = line.trim_start();
+    let b = t.as_bytes();
+    b.len() >= 2 && matches!(b[0], b'!' | b'c' | b'C' | b'*') && b[1] == b'$'
+}
+
+/// Line before which code for statement `si` is inserted: above any opening
+/// directives (e.g. `!$omp parallel do`) that belong to the statement.
+fn insert_pos(lines: &[String], stmts: &[Stmt], si: usize) -> usize {
+    let first = stmts[si].first;
+    let floor = if si > 0 { stmts[si - 1].last + 1 } else { 0 };
+    let mut p = first;
+    let mut k = first;
+    while k > floor {
+        k -= 1;
+        let t = lines[k].trim_start();
+        if is_directive(t) {
+            let ns: String = t.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_uppercase();
+            if ns[2..].contains("END") && (ns[2..].starts_with("OMPEND") || ns[2..].starts_with("ACCEND")) {
+                break;
+            }
+            p = k;
+        } else if !(t.is_empty() || t.starts_with('!') || (form_comment(&lines[k]))) {
+            break;
+        }
+    }
+    p
+}
+
+fn form_comment(l: &str) -> bool {
+    matches!(l.chars().next(), Some('C' | 'c' | '*'))
+}
+
 pub struct Instrumented {
     pub text: String,
     pub units: Vec<UnitInfo>,
 }
 
 /// Instrument all non-pure subroutines/functions whose name passes `filter`.
+#[allow(clippy::too_many_arguments)]
 pub fn instrument(
-    src: &Path,
+    text: &str,
+    form: Form,
     rel: &str,
+    dir: &Path,
     incdirs: &[PathBuf],
+    globals: &Globals,
     filter: &dyn Fn(&str) -> bool,
+    opts: &Opts,
 ) -> Result<Instrumented> {
-    let raw = std::fs::read(src).with_context(|| format!("read {}", src.display()))?;
-    let text = String::from_utf8_lossy(&raw);
     let lines: Vec<String> = text.lines().map(str::to_string).collect();
-    let form = form_of(src);
-    let ctx = Ctx {
-        dir: src.parent().map(Path::to_path_buf).unwrap_or_default(),
-        incdirs,
-        form,
-        depth: 0,
+    let ctx = Ctx { dir: dir.to_path_buf(), incdirs, form, depth: 0 };
+    let a = analyze(&lines, form, &ctx);
+    let stmts = &a.stmts;
+    let mut types = globals.types.clone();
+    types.extend(a.types.clone());
+    let mut local = Globals { types: HashMap::new(), modules: globals.modules.clone(), params: globals.params.clone() };
+    for u in a.units.iter().filter(|u| u.kind == Kind::Module) {
+        local.modules.insert(u.name.clone(), module_vars(u));
+        local.params.extend(u.params.iter().map(|(k, v)| (k.clone(), *v)));
+    }
+    let globals = &local;
+    let ex = Ex { types: &types, assumed: opts.assumed_size };
+    let all: HashMap<usize, &Unit> = a.units.iter().map(|u| (u.id, u)).collect();
+    let unit_names: HashSet<String> = a.units.iter().map(|u| u.name.clone()).collect();
+    let mut used_labels: HashSet<u32> = stmts.iter().filter_map(|s| s.label.as_deref()?.parse().ok()).collect();
+    let mut new_label = || {
+        let mut l = 99999u32;
+        while used_labels.contains(&l) {
+            l -= 1;
+        }
+        used_labels.insert(l);
+        l.to_string()
     };
-    let (stmts, units) = analyze(&lines, form, &ctx);
 
     let mut before: BTreeMap<usize, Vec<String>> = BTreeMap::new();
     let mut after: BTreeMap<usize, Vec<String>> = BTreeMap::new();
     let mut replace: BTreeMap<usize, (usize, Vec<String>)> = BTreeMap::new();
     let mut infos = Vec::new();
 
-    for u in &units {
-        if !matches!(u.kind, Kind::Sub | Kind::Func) || u.pure_ || !filter(&u.name) {
+    for u in &a.units {
+        if !matches!(u.kind, Kind::Sub | Kind::Func) || u.pure_ || u.header.is_none() || !filter(&u.name) {
             continue;
         }
-        let (Some(h), Some(end)) = (u.header, u.end) else { continue };
-        let (ev, xv) = traced(u);
+        let (Some(anchor), Some(end)) = (u.anchor, u.end) else { continue };
+        let (ev, xv) = traced(u, &u.args, &all, globals, &ex, &unit_names);
+        let mut params = globals.params.clone();
+        params.extend(u.params.iter().map(|(k, v)| (k.clone(), *v)));
         let mut dims = BTreeMap::new();
         for v in ev.iter().chain(&xv) {
-            if let Some(d) = v.dims.as_deref().and_then(|d| const_dims(d, &u.params)) {
+            if let Some(d) = v.dims.as_deref().and_then(|d| const_dims(d, &params)) {
                 dims.insert(v.label.clone(), d);
             }
         }
         infos.push(UnitInfo { name: u.name.clone(), file: rel.to_string(), dims });
 
-        after.entry(stmts[h].last).or_default().extend(emit(form, None, "USE ZURE_RT"));
+        after.entry(stmts[anchor].last).or_default().extend(rt_decls(form));
         let exit_at = u.contains.unwrap_or(end);
         let entry_at = u.first_exec.unwrap_or(exit_at);
-        before.entry(stmts[entry_at].first).or_default().extend(trace_block(form, &u.name, 'E', &ev));
+        before.entry(insert_pos(&lines, stmts, entry_at)).or_default().extend(trace_block(form, &u.name, 'E', &ev));
         let xb = trace_block(form, &u.name, 'X', &xv);
+
+        for (si, ename, eargs) in &u.entries {
+            let st = &stmts[*si];
+            let (eev, _) = traced(u, eargs, &all, globals, &ex, &unit_names);
+            let l = new_label();
+            let mut out = emit(form, None, &format!("GOTO {l}"));
+            out.extend(lines[st.first..=st.last].iter().cloned());
+            out.extend(trace_block(form, ename, 'E', &eev));
+            out.extend(emit(form, Some(&l), "CONTINUE"));
+            replace.insert(st.first, (st.last, out));
+        }
 
         for (si, r) in &u.returns {
             let st = &stmts[*si];
@@ -1180,16 +1639,18 @@ pub fn instrument(
         }
 
         let st = &stmts[exit_at];
+        // skip unreachable exit block after a final unlabeled RETURN
+        let prev_return = exit_at > 0
+            && u.contains.is_none()
+            && u.returns.iter().any(|(si, r)| *si + 1 == exit_at && matches!(r, Ret::Plain(_)) && stmts[*si].label.is_none());
         if u.contains.is_none() && st.label.is_some() {
             let mut out = emit(form, st.label.as_deref(), "CONTINUE");
             out.extend(xb);
             out.push(strip_label(form, &lines[st.first]));
-            for l in &lines[st.first + 1..=st.last] {
-                out.push(l.clone());
-            }
+            out.extend(lines[st.first + 1..=st.last].iter().cloned());
             replace.insert(st.first, (st.last, out));
-        } else {
-            before.entry(st.first).or_default().extend(xb);
+        } else if !prev_return {
+            before.entry(insert_pos(&lines, stmts, exit_at)).or_default().extend(xb);
         }
     }
 
@@ -1220,64 +1681,90 @@ pub fn instrument(
         }
         i += 1;
     }
+    if opts.runtime {
+        out.push_str(RUNTIME);
+    }
     Ok(Instrumented { text: out, units: infos })
 }
 
-/// Runtime support module, compiled before instrumented sources.
-pub const RUNTIME: &str = r#"module zure_rt
-  implicit none
-  logical, save :: zure_open = .false., zure_full = .false.
-  integer(8), save :: zure_n = 0, zure_lim = 0
-contains
-  logical function zure_b(name, tag)
-    character(*), intent(in) :: name, tag
-    character(len=1024) :: path, buf
-    integer :: l, st
-    zure_b = .false.
-    if (zure_full) return
-    if (.not. zure_open) then
-      call get_environment_variable('ZURE_TRACE', path, l, st)
-      if (st /= 0 .or. l == 0) path = 'zure.trace'
-      call get_environment_variable('ZURE_TRACE_LIMIT', buf, l, st)
-      if (st == 0 .and. l > 0) read(buf, *) zure_lim
-      open(7431, file=trim(path), status='replace', action='write', form='formatted')
-      zure_open = .true.
-    end if
-    zure_n = zure_n + 1
-    if (zure_lim > 0 .and. zure_n > zure_lim) then
-      write(7431, '(A)') '@L'
-      close(7431)
-      zure_full = .true.
-      return
-    end if
-    write(7431, '(A,A,1X,A)') '@', tag, name
-    zure_b = .true.
-  end function zure_b
-end module zure_rt
-"#;
+/// Trace runtime. Valid as both fixed and free form, F77 names, no modules.
+/// Writes a binary stream: event = -1, mode, tag, len, name; var = len, label, code, n, (esz, data | digest).
+pub const RUNTIME: &str = "\
+!     zure trace runtime
+      SUBROUTINE ZZRTB(NAME, TAG)
+      IMPLICIT NONE
+      CHARACTER*(*) NAME, TAG
+      INTEGER ZZRTON, ZZRTLU
+      COMMON /ZZRT/ ZZRTON, ZZRTLU
+!$OMP THREADPRIVATE(/ZZRT/)
+!$    INTEGER OMP_GET_THREAD_NUM
+!$    EXTERNAL OMP_GET_THREAD_NUM
+      INTEGER*8 N, FROM, LIM, DLIM
+      INTEGER MODE, LU, L, ST, I
+      CHARACTER*1024 PATH, BUF
+      CHARACTER*20 EV(5)
+      SAVE N, FROM, LIM, DLIM, MODE, LU
+      DATA N /0/, FROM /1/, LIM /0/, DLIM /0/, MODE /-1/, LU /0/
+      DATA EV(1) /'OMPI_COMM_WORLD_RANK'/
+      DATA EV(2) /'PMI_RANK'/
+      DATA EV(3) /'PMIX_RANK'/
+      DATA EV(4) /'MV2_COMM_WORLD_RANK'/
+      DATA EV(5) /'SLURM_PROCID'/
+      ZZRTON = 0
+!$    IF (OMP_GET_THREAD_NUM() .NE. 0) RETURN
+      IF (MODE .EQ. -1) THEN
+         MODE = 0
+         CALL GET_ENVIRONMENT_VARIABLE('ZURE_TRACE', PATH, L, ST)
+         IF (ST .NE. 0 .OR. L .EQ. 0) RETURN
+         DO 10 I = 1, 5
+            CALL GET_ENVIRONMENT_VARIABLE(TRIM(EV(I)), BUF, L, ST)
+            IF (ST .EQ. 0 .AND. L .GT. 0) THEN
+               PATH = TRIM(PATH)//'.'//BUF(1:L)
+               GOTO 11
+            ENDIF
+   10    CONTINUE
+   11    CONTINUE
+         CALL GET_ENVIRONMENT_VARIABLE('ZURE_TRACE_FROM', BUF, L, ST)
+         IF (ST .EQ. 0 .AND. L .GT. 0) READ (BUF(1:L), *) FROM
+         CALL GET_ENVIRONMENT_VARIABLE('ZURE_TRACE_LIMIT', BUF, L, ST)
+         IF (ST .EQ. 0 .AND. L .GT. 0) READ (BUF(1:L), *) LIM
+         CALL GET_ENVIRONMENT_VARIABLE('ZURE_TRACE_DLIMIT', BUF, L, ST)
+         IF (ST .EQ. 0 .AND. L .GT. 0) READ (BUF(1:L), *) DLIM
+         OPEN (NEWUNIT=LU, FILE=TRIM(PATH), ACCESS='STREAM')
+         MODE = 1
+      ENDIF
+      IF (MODE .EQ. 0) RETURN
+      N = N + 1
+      IF (N .GE. FROM .AND. N - FROM .LT. LIM) THEN
+         ZZRTON = 2
+      ELSE IF (N .LT. FROM .AND. (DLIM .LE. 0 .OR. N .LE. DLIM)) THEN
+         ZZRTON = 1
+      ELSE
+         WRITE (LU) -3
+         CLOSE (LU)
+         MODE = 0
+         RETURN
+      ENDIF
+      ZZRTLU = LU
+      WRITE (LU) -1, ZZRTON, ICHAR(TAG(1:1)), LEN(NAME), NAME
+      END
+";
 
 /// Order sources so that modules are compiled before their users.
-pub fn module_order(files: &[PathBuf]) -> Vec<PathBuf> {
+/// Returns the ordered files and, per file, indices of files it depends on.
+pub fn module_order(files: &[PathBuf]) -> (Vec<PathBuf>, Vec<Vec<usize>>) {
     let mut defs: HashMap<String, usize> = HashMap::new();
     let mut uses: Vec<Vec<String>> = Vec::new();
     for (i, f) in files.iter().enumerate() {
-        let text = std::fs::read(f).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
-        let lines: Vec<String> = text.lines().map(str::to_string).collect();
         let mut u = Vec::new();
-        for st in statements(&lines, form_of(f)) {
+        for st in statements(&read_lines(f), form_of(f)) {
             let ns = st.ns.as_str();
             if let Some(r) = ns.strip_prefix("MODULE") {
-                if !r.starts_with("PROCEDURE")
-                    && !r.starts_with("SUBROUTINE")
-                    && !r.starts_with("FUNCTION")
-                    && !has_top_eq(ns)
-                {
+                if !r.starts_with("PROCEDURE") && !r.starts_with("SUBROUTINE") && !r.starts_with("FUNCTION") && !has_top_eq(ns) {
                     defs.insert(ident(r).to_string(), i);
                 }
-            } else if let Some(r) = ns.strip_prefix("USE") {
-                let r = r.strip_prefix(",INTRINSIC::").or_else(|| r.strip_prefix(",NON_INTRINSIC::")).unwrap_or(r);
-                let r = r.strip_prefix("::").unwrap_or(r);
-                u.push(ident(r).to_string());
+            } else if let Some(us) = parse_use(ns) {
+                u.push(us.module);
             }
         }
         uses.push(u);
@@ -1302,7 +1789,17 @@ pub fn module_order(files: &[PathBuf]) -> Vec<PathBuf> {
     for i in 0..files.len() {
         visit(i, &uses, &defs, &mut state, &mut order);
     }
-    order.into_iter().map(|i| files[i].clone()).collect()
+    let pos: HashMap<usize, usize> = order.iter().enumerate().map(|(p, &i)| (i, p)).collect();
+    let deps = order
+        .iter()
+        .map(|&i| {
+            let mut d: Vec<usize> = uses[i].iter().filter_map(|m| defs.get(m)).filter(|&&j| j != i).map(|j| pos[j]).collect();
+            d.sort();
+            d.dedup();
+            d
+        })
+        .collect();
+    (order.into_iter().map(|i| files[i].clone()).collect(), deps)
 }
 
 #[cfg(test)]
@@ -1310,11 +1807,9 @@ mod tests {
     use super::*;
 
     fn run(src: &str, form: Form) -> (String, Vec<UnitInfo>) {
-        let dir = std::env::temp_dir().join(format!("zure_t_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let p = dir.join(if form == Form::Fixed { "a.f" } else { "a.f90" });
-        std::fs::write(&p, src).unwrap();
-        let r = instrument(&p, "a", &[], &|_| true).unwrap();
+        let g = Globals::default();
+        let o = Opts { assumed_size: 1, runtime: false };
+        let r = instrument(src, form, "a", Path::new("."), &[], &g, &|_| true, &o).unwrap();
         (r.text, r.units)
     }
 
@@ -1335,19 +1830,16 @@ mod tests {
   100 END
 ";
         let (t, u) = run(src, Form::Fixed);
-        assert!(t.contains("      USE ZURE_RT
-      IMPLICIT"), "{t}");
-        assert!(t.contains("IF(ZURE_B('CALC','E'))THEN"));
-        assert!(t.contains("WRITE(7431,'(A,*(1X,ES26.17E3))')'/STATE/U',U"));
-        assert!(t.contains("WRITE(7431,'(A,*(1X,I0))')'N',N"));
-        assert!(t.contains("WRITE(7431,'(A,*(1X,I0))')'/CNT/ICALL',ICALL"));
-        assert!(!t.contains("'F',F"), "assumed size skipped");
+        assert!(t.contains("IMPLICIT DOUBLE PRECISION (A-H,O-Z)\n      INTEGER ZZRTON,ZZRTLU\n"), "{t}");
+        assert!(t.contains("!$OMP THREADPRIVATE(/ZZRT/)"));
+        assert!(t.contains("CALL ZZRTB('CALC','E')"));
+        assert!(t.contains("WRITE(ZZRTLU)8,'/STATE/U',1,SIZE(U),STORAGE_SIZE(U)/8,U"));
+        assert!(t.contains("WRITE(ZZRTLU)1,'N',2,1,STORAGE_SIZE(N)/8,N"));
+        assert!(t.contains("'F',1,SIZE(F(1:(1)+0))"), "assumed size slice");
         assert!(t.contains("      IF(N.LE.0)THEN"));
         assert!(t.contains("100   CONTINUE"));
-        // entry block must come after statement function
         let sf = t.find("G(Y) = Y").unwrap();
-        let e = t.find("'CALC','E'").unwrap();
-        assert!(e > sf);
+        assert!(t.find("'CALC','E'").unwrap() > sf);
         assert_eq!(u[0].dims.get("/STATE/U"), Some(&vec![(1, 4)]));
         for l in t.lines() {
             assert!(l.chars().count() <= 72, "{l}");
@@ -1356,39 +1848,96 @@ mod tests {
 
     #[test]
     fn free_module() {
-        let src = "\
-module m
+        let src = "module m
   implicit none
   integer, parameter :: dp = kind(1d0)
+  real(dp) :: total = 0
+  real(dp), allocatable :: buf(:)
+  type pt
+    real(dp) :: x, y
+    integer :: id
+  end type
 contains
   pure function sq(x) result(y)
     real(dp), intent(in) :: x
     real(dp) :: y
     y = x*x
   end function
-  subroutine step(x, y, f)
+  subroutine step(x, y, p, c, f)
     real(dp), intent(inout) :: x(:)
     real(dp), intent(out) :: y
+    type(pt) :: p
+    complex(dp) :: c
     interface
       subroutine f(a)
         real(8) :: a
       end subroutine
     end interface
-    y = sum(x)
+    y = sum(x) + p%x
     if (y > 1.0_dp) return
+    total = total + y
     x = x + 1
   end subroutine step
 end module m
 ";
         let (t, u) = run(src, Form::Free);
         assert_eq!(u.len(), 1);
-        assert_eq!(u[0].name, "STEP");
         assert!(!t.contains("'SQ'"));
-        let e = t.find("ZURE_B('STEP','E')").unwrap();
-        let blk = &t[e..t[e..].find("ENDIF").unwrap() + e];
-        assert!(blk.contains("'X',X"));
-        assert!(!blk.contains("'Y',Y"), "intent(out) not traced on entry");
+        let e = t.find("ZZRTB('STEP','E')").unwrap();
+        let blk = &t[e..t[e..].find("ZZRTB('STEP','X')").unwrap() + e];
+        assert!(blk.contains("'X',1,SIZE(X)"));
+        assert!(!blk.contains("'Y',1"), "intent(out) not traced on entry");
+        assert!(blk.contains("'P%X',1,1"));
+        assert!(blk.contains("'P%ID',2,1"));
+        assert!(blk.contains("'C',3,1"));
+        assert!(blk.contains("'M::TOTAL',1,1"), "{blk}");
+        assert!(!blk.contains("BUF"), "unused module var not traced");
         assert!(t.contains("IF(Y>1.0_DP)THEN"));
-        assert_eq!(t.matches("ZURE_B('STEP','X')").count(), 2);
+        assert!(t.contains("implicit none\n      INTEGER ZZRTON") || t.contains("subroutine step(x, y, p, c, f)\n      INTEGER ZZRTON"));
+    }
+
+    #[test]
+    fn entry_and_alloc() {
+        let src = "      SUBROUTINE A(X)
+      REAL X
+      REAL, ALLOCATABLE :: W(:)
+      LOGICAL OK
+      COMMON /C/ OK
+      X = X + 1
+      RETURN
+      ENTRY B(X)
+      X = X * 2
+      END
+";
+        let (t, _) = run(src, Form::Fixed);
+        assert!(t.contains("      GOTO 99999\n      ENTRY B(X)\n      CALL ZZRTB('B','E')"), "{t}");
+        assert!(t.contains("99999 CONTINUE"));
+        assert!(t.contains("'/C/OK',4,1,STORAGE_SIZE(MERGE(1,0,OK))/8"));
+        assert!(!t.contains("RETURN \n      CALL ZZRTB('A','X')\n      ENTRY"), "no dead exit after RETURN");
+    }
+
+    #[test]
+    fn omp_directive() {
+        let src = "subroutine s(x, n)
+  integer :: n, i
+  real(8) :: x(n)
+  !$omp parallel do
+  do i = 1, n
+    x(i) = x(i) + 1
+  end do
+  !$omp end parallel do
+end subroutine
+";
+        let (t, _) = run(src, Form::Free);
+        let e = t.find("ZZRTB('S','E')").unwrap();
+        assert!(e < t.find("!$omp parallel do").unwrap(), "{t}");
+        assert!(t.find("ZZRTB('S','X')").unwrap() > t.find("!$omp end parallel do").unwrap(), "{t}");
+    }
+
+    #[test]
+    fn runtime_columns() {
+        for l in RUNTIME.lines() {
+            assert!(l.chars().count() <= 72, "{l}");
+        }
     }
 }

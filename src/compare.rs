@@ -9,11 +9,13 @@ pub struct Tol {
     pub rel: f64,
     pub ulp: u64,
     pub f32: bool,
+    #[serde(default)]
+    pub auto_abs: bool,
 }
 
 impl Tol {
     pub fn from_cfg(c: &crate::config::Compare) -> Self {
-        Self { abs: c.abs_tol, rel: c.rel_tol, ulp: c.ulp_tol, f32: c.precision == "f32" }
+        Self { abs: c.abs_tol, rel: c.rel_tol, ulp: c.ulp_tol, f32: c.precision == "f32", auto_abs: c.auto_abs }
     }
 }
 
@@ -190,11 +192,32 @@ pub fn noise_floor(base: &RunData, others: &[&RunData]) -> (Vec<f64>, Vec<String
     (floor, warn)
 }
 
+/// Max |value| per (output, column) of the baseline.
+fn column_max(base: &RunData) -> Vec<Vec<f64>> {
+    base.iter()
+        .map(|o| {
+            let mut m: Vec<f64> = Vec::new();
+            for l in &o.lines {
+                for (c, v) in l.nums.iter().enumerate() {
+                    if c >= m.len() {
+                        m.resize(c + 1, 0.0);
+                    }
+                    if v.is_finite() {
+                        m[c] = m[c].max(v.abs());
+                    }
+                }
+            }
+            m
+        })
+        .collect()
+}
+
 pub fn diff(base: &RunData, tgt: &RunData, tol: &Tol, noise: Option<&[f64]>, factor: f64) -> Diff {
     let mut d = Diff::default();
     d.structural = structural(base, tgt);
+    let cmax = if tol.auto_abs { column_max(base) } else { vec![] };
     let mut k = 0;
-    for (bo, to) in base.iter().zip(tgt) {
+    for (oi, (bo, to)) in base.iter().zip(tgt).enumerate() {
         for (bl, tl) in bo.lines.iter().zip(&to.lines) {
             if bl.nums.len() != tl.nums.len() {
                 break;
@@ -223,7 +246,9 @@ pub fn diff(base: &RunData, tgt: &RunData, tol: &Tol, noise: Option<&[f64]>, fac
                     ulp: e.ulp,
                     noise: nf,
                 };
-                if !passes(&e, tol) {
+                let ok = passes(&e, tol)
+                    || (tol.auto_abs && e.abs <= tol.rel * cmax.get(oi).and_then(|m| m.get(col)).copied().unwrap_or(0.0));
+                if !ok {
                     if nf > 0.0 && e.abs <= factor * nf {
                         d.n_noise += 1;
                     } else {
@@ -267,7 +292,7 @@ mod tests {
 
     #[test]
     fn verdicts() {
-        let t = Tol { abs: 0.0, rel: 1e-10, ulp: 0, f32: false };
+        let t = Tol { abs: 0.0, rel: 1e-10, ulp: 0, f32: false, auto_abs: false };
         let b = rd("x 1.0 2.0\n");
         assert_eq!(diff(&b, &rd("x 1.0 -0.0e0 2.0\n"), &t, None, 10.0).verdict(), Verdict::Zure);
         assert_eq!(diff(&b, &rd("x  1.0D0   2.00\n"), &t, None, 10.0).verdict(), Verdict::Identical);
