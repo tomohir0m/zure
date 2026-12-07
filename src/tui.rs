@@ -399,3 +399,90 @@ fn main_loop(term: &mut DefaultTerminal, app: &mut App) -> Result<()> {
         }
     }
 }
+
+#[cfg(test)]
+mod snapshot {
+    use super::*;
+    use ratatui::backend::TestBackend;
+    use ratatui::buffer::Cell as BCell;
+    use std::fmt::Write as _;
+    use std::path::Path;
+
+    fn hex(c: Color, fg: bool) -> Option<&'static str> {
+        Some(match c {
+            Color::Reset => return if fg { Some("#d4d4d4") } else { None },
+            Color::Red => if fg { "#f07178" } else { "#b03a48" },
+            Color::Green => "#a5d6a7",
+            Color::Yellow => "#ffcb6b",
+            Color::Cyan => "#89ddff",
+            Color::Magenta => "#c792ea",
+            Color::Gray => "#b0b8c4",
+            Color::DarkGray => if fg { "#6b7380" } else { "#343b46" },
+            Color::White => "#ffffff",
+            _ => "#d4d4d4",
+        })
+    }
+
+    fn esc(s: &str) -> String {
+        s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+    }
+
+    /// Render the dashboard to SVG: ZURE_SNAP=<zure.toml> [ZURE_SNAP_LOG=<file>] cargo test snapshot -- --ignored
+    #[test]
+    #[ignore]
+    fn render_svg() {
+        let Ok(cfg) = std::env::var("ZURE_SNAP") else { return };
+        let mut app = App::new(Config::load(Path::new(&cfg)).unwrap());
+        if let Ok(p) = std::env::var("ZURE_SNAP_LOG") {
+            app.log(std::fs::read_to_string(p).unwrap());
+        }
+        let sel = app.rows.iter().position(|r| app.locates.contains_key(&r.label)).unwrap_or(0);
+        app.state.select(Some(sel));
+        let (w, h) = (118u16, 40u16);
+        let mut term = ratatui::Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        let buf = term.backend().buffer().clone();
+        let (cw, lh) = (8.4f64, 18.0f64);
+        let mut s = String::new();
+        let _ = write!(
+            s,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="{}" height="{}" font-family="Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="14"><rect width="100%" height="100%" rx="8" fill="#1e2128"/>"##,
+            w as f64 * cw + 24.0,
+            h as f64 * lh + 24.0
+        );
+        let key = |c: &BCell| (c.fg, c.bg, c.modifier.contains(Modifier::BOLD));
+        for y in 0..h {
+            let mut x = 0u16;
+            while x < w {
+                let k = key(&buf[(x, y)]);
+                let x0 = x;
+                let mut text = String::new();
+                while x < w && key(&buf[(x, y)]) == k {
+                    text.push_str(buf[(x, y)].symbol());
+                    x += 1;
+                }
+                let (px, py) = (12.0 + x0 as f64 * cw, 12.0 + y as f64 * lh);
+                let n = (x - x0) as f64;
+                if let Some(bg) = hex(k.1, false) {
+                    let _ = write!(s, r#"<rect x="{px:.1}" y="{py:.1}" width="{:.1}" height="{lh}" fill="{bg}"/>"#, n * cw);
+                }
+                if text.trim().is_empty() {
+                    continue;
+                }
+                let fg = hex(k.0, true).unwrap();
+                let bold = if k.2 { r#" font-weight="bold""# } else { "" };
+                let _ = write!(
+                    s,
+                    r#"<text x="{px:.1}" y="{:.1}" fill="{fg}"{bold} xml:space="preserve" textLength="{:.1}" lengthAdjust="spacingAndGlyphs">{}</text>"#,
+                    py + 13.5,
+                    n * cw,
+                    esc(&text)
+                );
+            }
+        }
+        s.push_str("</svg>\n");
+        let out = std::env::var("ZURE_SNAP_OUT").unwrap_or_else(|_| "docs/tui.svg".into());
+        std::fs::create_dir_all(Path::new(&out).parent().unwrap()).unwrap();
+        std::fs::write(out, s).unwrap();
+    }
+}

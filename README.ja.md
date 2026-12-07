@@ -1,0 +1,190 @@
+# zure
+
+> **zure** (ズレ) — a forensic numerical drift detector for Fortran.
+
+[English](README.md)
+
+同じFortranプログラムを複数のコンパイラ・最適化オプションでビルド・実行し、数値結果のズレを検出して、どのファイル・どのサブルーチンの何回目の呼び出しでズレ始めたかまで特定するTUIツールです。
+
+![zure TUI](docs/tui.svg)
+
+## 特徴
+
+- 既存のプログラムをそのまま使えます。ソース・実行方法・出力ファイルを `zure.toml` に書くだけです
+- Make / CMake / fpm など既存のビルドシステムも利用できます（`project.build`）
+- 出力を数値として比較します（書式差、`1.0D+00`、`-0.0`、`0.123-100` などを吸収）。テキストのほか、Fortran unformatted、生バイナリ、NetCDF（`ncdump`）、HDF5（`h5dump`）、任意の変換コマンドに対応しています
+- 絶対誤差・相対誤差・ULP で判定します。0 付近の値は列ごとのスケールで判定し（`auto_abs`）、不要な行は正規表現で除外できます
+- 基準ビルドの繰り返し実行と「等価ビルド」からノイズ床を推定し、それを超えるズレだけを ZURE と判定します（`run` と `locate` で同じ判定を使います）
+- 原因特定（`locate`）
+  1. ファイル探索：基準／対象フラグのオブジェクトを混ぜてリンクし、デルタデバッグ（ddmin）でズレを生むソースの最小集合を求めます
+  2. サブルーチン追跡：ソースを自動計装し、引数・COMMON・モジュール変数・ホスト変数を入口・出口で記録し、最初にズレた呼び出しを特定します
+- 固定形式 FORTRAN 77（COMMON、INCLUDE、暗黙の型、文関数、ENTRY、ラベル付き RETURN/END）から現代の Fortran（モジュール、派生型、`allocatable`/`pointer`/`optional`、`contains`）まで対応しています。`#ifdef` を含む `.F`/`.F90` は先に前処理します
+- OpenMP（マスタースレッドのみ記録）、MPI（ランクごとに別ファイル）でも動作します
+- コンパイル結果は内容ハッシュでキャッシュし、依存のないファイルは並列にコンパイルします
+
+## インストール
+
+```sh
+cargo install --path .
+```
+
+## 使い方
+
+```sh
+zure init           # zure.toml の雛形を作成
+zure                # TUI（r: 実行, l: 原因特定, p: レポート, q: 終了）
+zure run            # 表を出力（ZURE があれば終了コード 1）
+zure locate "gfortran -O3fm"
+zure report         # zure-report.md を出力
+```
+
+```
+$ zure run
+build           max_rel_err    max_ulp  verdict
+gfortran -O0              -          -  baseline
+gfortran -O2            0.0          0  ✓ identical
+gfortran -O3fm       6.2e-1     6.7e15  ✗ ZURE
+
+$ zure locate "gfortran -O3fm"
+stage 1: file search (ddmin)
+  [main.f, flux.f, update.f] -> ZURE
+  [] -> ok
+  [main.f, flux.f] -> ZURE
+  [main.f] -> ok
+  [flux.f] -> ZURE
+stage 2: subroutine trace
+  digest pass
+  first digest mismatch at record 6; full pass
+files: flux.f
+→ first zure: flux.f, subroutine CALC_FLUX (call #3, exit)
+  variable: COMMON /STATE/ F(2)
+  baseline = 8.388084005544347e-1
+  target   = 8.388084005544346e-1
+  rel = 1.3e-16, ulp = 1, 15 value(s) differ
+  origin: inside CALC_FLUX (between entry and return)
+→ first beyond tolerance: flux.f, subroutine CALC_FLUX (call #41, exit)
+  ...
+hint: FMA contraction changes rounding; try -ffp-contract=off for CALC_FLUX
+```
+
+## 設定
+
+```toml
+[project]
+name = "model"
+sources = ["src/*.f", "src/*.f90"]   # モジュール依存順は自動解決
+include = ["include"]
+run = "mpirun -np 4 {exe} \"my input.nml\""  # {exe} は実行ファイル。引用符可、`< file` で標準入力
+inputs = ["my input.nml"]            # 実行ディレクトリにコピー
+outputs = [
+  "stdout",
+  "result.dat",
+  { path = "restart.bin", format = "unformatted", dtype = "f64" },
+  { path = "field.raw", format = "raw", dtype = "f32" },
+  { path = "out.nc", format = "ncdump" },
+  { path = "out.h5", filter = "h5dump -d /u {file}" },
+]
+timeout = 600
+env = { OMP_NUM_THREADS = "4" }
+
+# 既存ビルドシステムを使う場合（プロジェクトのコピー上で実行、FC/FFLAGS も設定）
+# build = "make -B FC={fc} FFLAGS='{flags}'"
+# exe = "bin/model"
+# exclude = ["data/*"]               # コピーしないパス
+
+[compilers.flang]
+command = "flang-new"                # 省略時は名前をそのままコマンドとして使う
+# mod_flag = "-module-dir"           # .mod 出力先フラグ（省略時は作業ディレクトリ）
+# preprocess = ["-E", "-cpp"]        # 前処理結果を標準出力に出す引数
+
+[[build]]
+compiler = "gfortran"
+flags = ["-O0"]
+baseline = true
+
+[[build]]
+label = "gfortran -O3fm"
+compiler = "gfortran"
+flags = ["-O3", "-ffast-math", "-march=native"]
+
+[[build]]
+compiler = "flang"
+flags = ["-O2"]
+env = { OMP_NUM_THREADS = "4" }
+
+[compare]
+abs_tol = 0.0
+rel_tol = 1e-10
+ulp_tol = 0
+auto_abs = true                      # 列の最大値 × rel_tol を絶対誤差の下限にする
+precision = "f64"                    # ULP を数える精度 (f64 / f32)
+ignore = ["elapsed", "^ *date"]
+
+[noise]
+runs = 3                             # 基準ビルドの実行回数
+builds = []                          # 基準と等価とみなすビルド
+factor = 10.0                        # ノイズ床の何倍まで許容するか
+
+[locate]
+ulp_tol = 0                          # 追跡で「ズレ」とみなす ULP
+digest = true                        # まずダイジェストだけ記録し、最初の不一致以降を全値で記録
+trace_limit = 20000000               # ダイジェストを記録する呼び出し数の上限
+window = 200000                      # 全値を記録する呼び出し数
+assumed_size = 1                     # 大きさ引継ぎ配列 (*) から記録する要素数（0 で除外）
+rank = 0                             # 比較する MPI ランク
+units = []                           # 計装するサブルーチン名（glob）
+skip_files = false
+```
+
+## 判定
+
+| verdict | 意味 |
+|---|---|
+| ✓ identical | 全値がビット一致 |
+| ✓ within tolerance | 差はあるが許容誤差内 |
+| ~ within noise | 許容誤差は超えるが、基準自体の揺らぎの範囲内 |
+| ✗ ZURE | ノイズを超えるズレ、または出力構造の違い |
+| ! failed | ビルド・実行失敗 |
+
+## 原因特定の仕組み
+
+- 基準と対象が同じコンパイラで直接ビルドする場合、フラグ違いのオブジェクトを混ぜてリンクし、ddmin でズレを再現するファイルの最小集合を求めます。リンク時フラグだけが原因（FTZ/DAZ など）の場合も判別します
+- 該当ファイルの `SUBROUTINE` / `FUNCTION` / `ENTRY` に入口・出口の記録処理を挿入します（`PURE`/`ELEMENTAL` は除外し、元のソースは変更しません）
+  - `USE` や追加ファイルは使わず、`COMMON` と外部サブルーチンで接続します。ランタイムは計装したファイルの末尾に追加します（F2008 の組み込み関数 `STORAGE_SIZE`・`TRANSFER`・`NEWUNIT=` などを使用します）
+  - 名前は `ZZRT*`、装置番号は `NEWUNIT=` で確保します。計装ビルドでは `-std=` / `-pedantic` / `-Werror` を外します
+- 記録対象は次のとおりです
+  - 実数・整数・複素数・論理型の引数（`intent(out)` は出口のみ）、COMMON 変数、関数の戻り値
+  - 使用しているモジュール変数（`USE`/`ONLY`/別名を解決）、内部手続きが参照するホスト変数
+  - 派生型は数値成分に展開します（`EXTENDS` を含み、2 段まで）
+  - `allocatable` / `pointer` / `optional` は `ALLOCATED` / `ASSOCIATED` / `PRESENT` で確認してから記録します
+  - 大きさ引継ぎ配列（`*`）は先頭の `assumed_size` 要素を記録します
+- トレースはバイナリ形式です。まず変数ごとのダイジェスト（位置依存の 64 ビットハッシュ）だけを記録して最初の不一致を探し、その地点から `window` 件だけ全値を記録して比較します。トレースの整数は 4 バイト固定のため、`-fdefault-integer-8` / `-i8` のビルドでも動作します
+- 最初にずれた記録を報告します
+  - 出口でずれた場合：そのサブルーチン内部が原因です
+  - 入口でずれた場合：呼び出し元がその前に計算した値が原因です
+- 最初のビット差と、許容誤差を初めて超えた地点の両方を表示します
+- 計装でズレが消えた場合（最適化が変わるハイゼンバグ）は、原因ファイルを計装せず周辺だけを計装して再試行し、その呼び出し境界でズレを示します
+
+計装後のソースは `zure instrument <file>` で確認できます。作業ファイルとコンパイルキャッシュは `.zure/` に置かれます。
+
+## 制限
+
+- ファイル探索（stage 1）は、直接ビルドで基準と対象が同じコンパイラの場合のみ行います
+- OpenMP の並列領域内の呼び出しはマスタースレッド分だけ記録します
+- 文字型・手続きポインタ・`CLASS(*)` は記録しません
+
+## デモ
+
+| ディレクトリ | 内容 | 期待結果 |
+|---|---|---|
+| `examples/lorenz` | ローレンツ方程式（カオス、モジュール） | `-O3 -ffast-math` で ZURE、`RK4` → `RHS` に到達 |
+| `examples/heat` | 1次元熱伝導（安定、固定形式） | 許容誤差内（誤検知しない） |
+| `examples/legacy` | 結合写像格子（COMMON/INCLUDE 多用の F77） | `flux.f` の `CALC_FLUX` に到達 |
+
+```sh
+cd examples/legacy && zure
+```
+
+## ライセンス
+
+Apache-2.0

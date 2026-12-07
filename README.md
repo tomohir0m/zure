@@ -1,39 +1,41 @@
 # zure
 
-> **zure** (ズレ) — a forensic numerical drift detector for Fortran.
+> **zure** (ズレ, "drift") — a forensic numerical drift detector for Fortran.
 
-[English](README.en.md)
+[日本語](README.ja.md)
 
-同じFortranプログラムを複数のコンパイラ・最適化オプションでビルド・実行し、数値結果のズレを検出して、どのファイル・どのサブルーチンの何回目の呼び出しでズレ始めたかまで特定するTUIツールです。
+A TUI tool that builds and runs the same Fortran program with several compilers and optimization flags, detects drift in the numerical results, and pinpoints the file, the subroutine and the call number where the drift begins.
 
-## 特徴
+![zure TUI](docs/tui.svg)
 
-- 既存のプログラムをそのまま使えます。ソース・実行方法・出力ファイルを `zure.toml` に書くだけです
-- Make / CMake / fpm など既存のビルドシステムも利用できます（`project.build`）
-- 出力を数値として比較します（書式差、`1.0D+00`、`-0.0`、`0.123-100` などを吸収）。テキストのほか、Fortran unformatted、生バイナリ、NetCDF（`ncdump`）、HDF5（`h5dump`）、任意の変換コマンドに対応しています
-- 絶対誤差・相対誤差・ULP で判定します。0 付近の値は列ごとのスケールで判定し（`auto_abs`）、不要な行は正規表現で除外できます
-- 基準ビルドの繰り返し実行と「等価ビルド」からノイズ床を推定し、それを超えるズレだけを ZURE と判定します（`run` と `locate` で同じ判定を使います）
-- 原因特定（`locate`）
-  1. ファイル探索：基準／対象フラグのオブジェクトを混ぜてリンクし、デルタデバッグ（ddmin）でズレを生むソースの最小集合を求めます
-  2. サブルーチン追跡：ソースを自動計装し、引数・COMMON・モジュール変数・ホスト変数を入口・出口で記録し、最初にズレた呼び出しを特定します
-- 固定形式 FORTRAN 77（COMMON、INCLUDE、暗黙の型、文関数、ENTRY、ラベル付き RETURN/END）から現代の Fortran（モジュール、派生型、`allocatable`/`pointer`/`optional`、`contains`）まで対応しています。`#ifdef` を含む `.F`/`.F90` は先に前処理します
-- OpenMP（マスタースレッドのみ記録）、MPI（ランクごとに別ファイル）でも動作します
-- コンパイル結果は内容ハッシュでキャッシュし、依存のないファイルは並列にコンパイルします
+## Features
 
-## インストール
+- Works on existing programs as they are: describe the sources, the run command and the output files in `zure.toml`
+- Existing build systems such as Make / CMake / fpm can be used (`project.build`)
+- Outputs are compared as numbers (formatting differences such as `1.0D+00`, `-0.0` and `0.123-100` are absorbed). Besides text, Fortran unformatted, raw binary, NetCDF (`ncdump`), HDF5 (`h5dump`) and any conversion command are supported
+- Judged by absolute error, relative error and ULP. Values near zero are judged against a per-column scale (`auto_abs`), and unwanted lines can be excluded with regular expressions
+- A noise floor is estimated from repeated baseline runs and "equivalent builds"; only drift beyond it is judged ZURE (`run` and `locate` use the same judgment)
+- Root-cause search (`locate`)
+  1. File search: links objects built with baseline / target flags together and finds the minimal set of sources causing the drift by delta debugging (ddmin)
+  2. Subroutine trace: instruments the sources automatically, records arguments, COMMON, module variables and host variables at entry and exit, and finds the first call that drifts
+- Supports fixed-form FORTRAN 77 (COMMON, INCLUDE, implicit typing, statement functions, ENTRY, labeled RETURN/END) through modern Fortran (modules, derived types, `allocatable`/`pointer`/`optional`, `contains`). `.F`/`.F90` files containing `#ifdef` are preprocessed first
+- Works with OpenMP (master thread only is recorded) and MPI (one file per rank)
+- Compiled objects are cached by content hash, and independent files are compiled in parallel
+
+## Install
 
 ```sh
 cargo install --path .
 ```
 
-## 使い方
+## Usage
 
 ```sh
-zure init           # zure.toml の雛形を作成
-zure                # TUI（r: 実行, l: 原因特定, p: レポート, q: 終了）
-zure run            # 表を出力（ZURE があれば終了コード 1）
+zure init           # create a zure.toml template
+zure                # TUI (r: run, l: locate, p: report, q: quit)
+zure run            # print the table (exit code 1 if any ZURE)
 zure locate "gfortran -O3fm"
-zure report         # zure-report.md を出力
+zure report         # write zure-report.md
 ```
 
 ```
@@ -65,15 +67,15 @@ files: flux.f
 hint: FMA contraction changes rounding; try -ffp-contract=off for CALC_FLUX
 ```
 
-## 設定
+## Configuration
 
 ```toml
 [project]
 name = "model"
-sources = ["src/*.f", "src/*.f90"]   # モジュール依存順は自動解決
+sources = ["src/*.f", "src/*.f90"]   # module dependency order is resolved automatically
 include = ["include"]
-run = "mpirun -np 4 {exe} \"my input.nml\""  # {exe} は実行ファイル。引用符可、`< file` で標準入力
-inputs = ["my input.nml"]            # 実行ディレクトリにコピー
+run = "mpirun -np 4 {exe} \"my input.nml\""  # {exe} is the executable; quotes allowed, `< file` for stdin
+inputs = ["my input.nml"]            # copied into the run directory
 outputs = [
   "stdout",
   "result.dat",
@@ -85,15 +87,15 @@ outputs = [
 timeout = 600
 env = { OMP_NUM_THREADS = "4" }
 
-# 既存ビルドシステムを使う場合（プロジェクトのコピー上で実行、FC/FFLAGS も設定）
+# Using an existing build system (runs on a copy of the project, also sets FC/FFLAGS)
 # build = "make -B FC={fc} FFLAGS='{flags}'"
 # exe = "bin/model"
-# exclude = ["data/*"]               # コピーしないパス
+# exclude = ["data/*"]               # paths not copied
 
 [compilers.flang]
-command = "flang-new"                # 省略時は名前をそのままコマンドとして使う
-# mod_flag = "-module-dir"           # .mod 出力先フラグ（省略時は作業ディレクトリ）
-# preprocess = ["-E", "-cpp"]        # 前処理結果を標準出力に出す引数
+command = "flang-new"                # defaults to the name itself
+# mod_flag = "-module-dir"           # .mod output flag (default: working directory)
+# preprocess = ["-E", "-cpp"]        # args that print preprocessed source to stdout
 
 [[build]]
 compiler = "gfortran"
@@ -114,75 +116,75 @@ env = { OMP_NUM_THREADS = "4" }
 abs_tol = 0.0
 rel_tol = 1e-10
 ulp_tol = 0
-auto_abs = true                      # 列の最大値 × rel_tol を絶対誤差の下限にする
-precision = "f64"                    # ULP を数える精度 (f64 / f32)
+auto_abs = true                      # column max × rel_tol as a lower bound on abs error
+precision = "f64"                    # precision for counting ULP (f64 / f32)
 ignore = ["elapsed", "^ *date"]
 
 [noise]
-runs = 3                             # 基準ビルドの実行回数
-builds = []                          # 基準と等価とみなすビルド
-factor = 10.0                        # ノイズ床の何倍まで許容するか
+runs = 3                             # baseline runs
+builds = []                          # builds regarded as equivalent to the baseline
+factor = 10.0                        # tolerated multiple of the noise floor
 
 [locate]
-ulp_tol = 0                          # 追跡で「ズレ」とみなす ULP
-digest = true                        # まずダイジェストだけ記録し、最初の不一致以降を全値で記録
-trace_limit = 20000000               # ダイジェストを記録する呼び出し数の上限
-window = 200000                      # 全値を記録する呼び出し数
-assumed_size = 1                     # 大きさ引継ぎ配列 (*) から記録する要素数（0 で除外）
-rank = 0                             # 比較する MPI ランク
-units = []                           # 計装するサブルーチン名（glob）
+ulp_tol = 0                          # ULP regarded as drift in the trace
+digest = true                        # record digests first, full values from the first mismatch
+trace_limit = 20000000               # max calls recorded as digests
+window = 200000                      # calls recorded in full
+assumed_size = 1                     # elements recorded from assumed-size (*) arrays (0 to skip)
+rank = 0                             # MPI rank to compare
+units = []                           # subroutine names to instrument (glob)
 skip_files = false
 ```
 
-## 判定
+## Verdicts
 
-| verdict | 意味 |
+| verdict | meaning |
 |---|---|
-| ✓ identical | 全値がビット一致 |
-| ✓ within tolerance | 差はあるが許容誤差内 |
-| ~ within noise | 許容誤差は超えるが、基準自体の揺らぎの範囲内 |
-| ✗ ZURE | ノイズを超えるズレ、または出力構造の違い |
-| ! failed | ビルド・実行失敗 |
+| ✓ identical | all values bitwise equal |
+| ✓ within tolerance | differences within tolerance |
+| ~ within noise | beyond tolerance, but within the baseline's own fluctuation |
+| ✗ ZURE | drift beyond noise, or different output structure |
+| ! failed | build or run failed |
 
-## 原因特定の仕組み
+## How locate works
 
-- 基準と対象が同じコンパイラで直接ビルドする場合、フラグ違いのオブジェクトを混ぜてリンクし、ddmin でズレを再現するファイルの最小集合を求めます。リンク時フラグだけが原因（FTZ/DAZ など）の場合も判別します
-- 該当ファイルの `SUBROUTINE` / `FUNCTION` / `ENTRY` に入口・出口の記録処理を挿入します（`PURE`/`ELEMENTAL` は除外し、元のソースは変更しません）
-  - `USE` や追加ファイルは使わず、`COMMON` と外部サブルーチンで接続します。ランタイムは計装したファイルの末尾に追加します（F2008 の組み込み関数 `STORAGE_SIZE`・`TRANSFER`・`NEWUNIT=` などを使用します）
-  - 名前は `ZZRT*`、装置番号は `NEWUNIT=` で確保します。計装ビルドでは `-std=` / `-pedantic` / `-Werror` を外します
-- 記録対象は次のとおりです
-  - 実数・整数・複素数・論理型の引数（`intent(out)` は出口のみ）、COMMON 変数、関数の戻り値
-  - 使用しているモジュール変数（`USE`/`ONLY`/別名を解決）、内部手続きが参照するホスト変数
-  - 派生型は数値成分に展開します（`EXTENDS` を含み、2 段まで）
-  - `allocatable` / `pointer` / `optional` は `ALLOCATED` / `ASSOCIATED` / `PRESENT` で確認してから記録します
-  - 大きさ引継ぎ配列（`*`）は先頭の `assumed_size` 要素を記録します
-- トレースはバイナリ形式です。まず変数ごとのダイジェスト（位置依存の 64 ビットハッシュ）だけを記録して最初の不一致を探し、その地点から `window` 件だけ全値を記録して比較します。トレースの整数は 4 バイト固定のため、`-fdefault-integer-8` / `-i8` のビルドでも動作します
-- 最初にずれた記録を報告します
-  - 出口でずれた場合：そのサブルーチン内部が原因です
-  - 入口でずれた場合：呼び出し元がその前に計算した値が原因です
-- 最初のビット差と、許容誤差を初めて超えた地点の両方を表示します
-- 計装でズレが消えた場合（最適化が変わるハイゼンバグ）は、原因ファイルを計装せず周辺だけを計装して再試行し、その呼び出し境界でズレを示します
+- When baseline and target are built directly with the same compiler, objects with different flags are linked together and ddmin finds the minimal set of files reproducing the drift. Cases caused only by link-time flags (FTZ/DAZ etc.) are detected as well
+- Entry/exit recording is inserted into each `SUBROUTINE` / `FUNCTION` / `ENTRY` of those files (`PURE`/`ELEMENTAL` excluded; the original sources are not modified)
+  - No `USE` or extra files: the code connects through `COMMON` and external subroutines. The runtime is appended to an instrumented file (it uses F2008 intrinsics such as `STORAGE_SIZE`, `TRANSFER` and `NEWUNIT=`)
+  - Names are `ZZRT*` and the unit number comes from `NEWUNIT=`. Traced builds drop `-std=` / `-pedantic` / `-Werror`
+- What is recorded
+  - Real, integer, complex and logical arguments (`intent(out)` at exit only), COMMON variables, function results
+  - Module variables in use (`USE`/`ONLY`/renames resolved), host variables referenced by internal procedures
+  - Derived types expanded into numeric components (including `EXTENDS`, two levels deep)
+  - `allocatable` / `pointer` / `optional` recorded after checking `ALLOCATED` / `ASSOCIATED` / `PRESENT`
+  - The first `assumed_size` elements of assumed-size arrays (`*`)
+- Traces are binary. A first pass records only a per-variable digest (position-dependent 64-bit hash) to find the first mismatch; from there, `window` records are written in full and compared. Trace integers are fixed at 4 bytes, so `-fdefault-integer-8` / `-i8` builds work too
+- The first drifting record is reported
+  - Drift at exit: the cause is inside that subroutine
+  - Drift at entry: the cause is a value computed earlier by the caller
+- Both the first bit difference and the first point beyond tolerance are shown
+- If instrumentation makes the drift vanish (a heisenbug from changed optimization), zure retries with the culprit files left uninstrumented and shows the drift at the calls into them
 
-計装後のソースは `zure instrument <file>` で確認できます。作業ファイルとコンパイルキャッシュは `.zure/` に置かれます。
+The instrumented source can be inspected with `zure instrument <file>`. Work files and the compile cache live in `.zure/`.
 
-## 制限
+## Limitations
 
-- ファイル探索（stage 1）は、直接ビルドで基準と対象が同じコンパイラの場合のみ行います
-- OpenMP の並列領域内の呼び出しはマスタースレッド分だけ記録します
-- 文字型・手続きポインタ・`CLASS(*)` は記録しません
+- File search (stage 1) runs only for direct builds where baseline and target use the same compiler
+- Inside OpenMP parallel regions, only the master thread's calls are recorded
+- Character, procedure pointers and `CLASS(*)` are not recorded
 
-## デモ
+## Demos
 
-| ディレクトリ | 内容 | 期待結果 |
+| directory | contents | expected |
 |---|---|---|
-| `examples/lorenz` | ローレンツ方程式（カオス、モジュール） | `-O3 -ffast-math` で ZURE、`RK4` → `RHS` に到達 |
-| `examples/heat` | 1次元熱伝導（安定、固定形式） | 許容誤差内（誤検知しない） |
-| `examples/legacy` | 結合写像格子（COMMON/INCLUDE 多用の F77） | `flux.f` の `CALC_FLUX` に到達 |
+| `examples/lorenz` | Lorenz equations (chaotic, modules) | ZURE with `-O3 -ffast-math`, reaches `RK4` → `RHS` |
+| `examples/heat` | 1D heat conduction (stable, fixed form) | within tolerance (no false positive) |
+| `examples/legacy` | coupled map lattice (F77 with heavy COMMON/INCLUDE) | reaches `CALC_FLUX` in `flux.f` |
 
 ```sh
 cd examples/legacy && zure
 ```
 
-## ライセンス
+## License
 
 Apache-2.0

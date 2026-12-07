@@ -307,13 +307,18 @@ pub fn compare(
                 let mut first = None;
                 let mut worst: Option<(usize, f64)> = None;
                 let mut nd = 0;
+                // auto_abs: scale of this variable; subnormal/zero pairs (FTZ, uninitialized work arrays) pass
+                let scale = va.iter().filter(|v| v.is_finite()).fold(0.0f64, |m, v| m.max(v.abs()));
+                let tiny = if tol.f32 { f32::MIN_POSITIVE as f64 } else { f64::MIN_POSITIVE };
                 for i in 0..va.len() {
                     let e = err(va[i], vb[i], tol.f32);
                     if e.ulp > ulp_tol {
                         nd += 1;
                         first.get_or_insert(i);
                     }
-                    if !passes(&e, tol) && worst.map_or(true, |w| e.rel > w.1) {
+                    let ok = passes(&e, tol)
+                        || (tol.auto_abs && (e.abs <= tol.rel * scale || (va[i].abs() < tiny && vb[i].abs() < tiny)));
+                    if !ok && worst.map_or(true, |w| e.rel > w.1) {
                         worst = Some((i, e.rel));
                     }
                 }
