@@ -298,7 +298,9 @@ fn excluded(rel: &str, pats: &[glob::Pattern]) -> bool {
     matches!(top, ".zure" | ".git" | "target") || pats.iter().any(|p| p.matches(rel))
 }
 
-fn sync_tree(src: &Path, dst: &Path, base: &Path, pats: &[glob::Pattern]) -> Result<()> {
+/// Mirror `src` into `dst`. Files are skipped by size + mtime unless listed in `dirty`
+/// (overwritten by a previous instrumented build); content is compared before copying.
+fn sync_tree(src: &Path, dst: &Path, base: &Path, pats: &[glob::Pattern], dirty: &std::collections::HashSet<String>) -> Result<()> {
     fs::create_dir_all(dst)?;
     for e in fs::read_dir(src)? {
         let e = e?;
@@ -309,8 +311,15 @@ fn sync_tree(src: &Path, dst: &Path, base: &Path, pats: &[glob::Pattern]) -> Res
         }
         let d = dst.join(e.file_name());
         if e.file_type()?.is_dir() {
-            sync_tree(&p, &d, base, pats)?;
+            sync_tree(&p, &d, base, pats, dirty)?;
         } else {
+            if !dirty.contains(&rel) {
+                if let (Ok(a), Ok(b)) = (e.metadata(), fs::metadata(&d)) {
+                    if a.len() == b.len() && matches!((a.modified(), b.modified()), (Ok(x), Ok(y)) if y >= x) {
+                        continue;
+                    }
+                }
+            }
             let new = fs::read(&p)?;
             if fs::read(&d).ok().as_deref() != Some(&new[..]) {
                 // fs::copy keeps permission bits (build scripts stay executable)
@@ -333,13 +342,19 @@ pub fn external_build(
     let tree = dir.join("tree");
     let pats: Vec<glob::Pattern> =
         cfg.project.exclude.iter().filter_map(|p| glob::Pattern::new(p).ok()).collect();
-    sync_tree(&cfg.root, &tree, &cfg.root, &pats)?;
+    let list = dir.join("replaced");
+    let dirty = fs::read_to_string(&list).unwrap_or_default().lines().map(String::from).collect();
+    sync_tree(&cfg.root, &tree, &cfg.root, &pats, &dirty)?;
+    let mut names = String::new();
     for (rel, text) in replace {
         let p = tree.join(rel);
         if fs::read(&p).ok().as_deref() != Some(text.as_bytes()) {
             fs::write(&p, text)?;
         }
+        names += &format!("{rel}
+");
     }
+    fs::write(&list, names)?;
     let fc = cfg.compiler_cmd(&b.compiler);
     let fl = flags.join(" ");
     let cmdline = cfg.project.build.as_deref().unwrap_or("").replace("{fc}", &fc).replace("{flags}", &fl);

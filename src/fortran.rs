@@ -466,6 +466,8 @@ pub struct Decl {
     optional: bool,
     external: bool,
     param: bool,
+    /// PRIVATE / PUBLIC attribute, if given
+    private: Option<bool>,
 }
 
 struct Entity {
@@ -515,6 +517,8 @@ fn parse_typedecl(ns: &str) -> Option<Vec<Entity>> {
             base.param = true;
         } else if a == "EXTERNAL" {
             base.external = true;
+        } else if a == "PRIVATE" || a == "PUBLIC" {
+            base.private = Some(a == "PRIVATE");
         }
     }
     let mut out = Vec::new();
@@ -545,6 +549,9 @@ fn merge(dst: &mut Decl, src: &Decl) {
     dst.optional |= src.optional;
     dst.external |= src.external;
     dst.param |= src.param;
+    if src.private.is_some() {
+        dst.private = src.private;
+    }
 }
 
 // ---------- program units ----------
@@ -553,6 +560,8 @@ fn merge(dst: &mut Decl, src: &Decl) {
 enum Kind {
     Program,
     Module,
+    /// named after its ancestor module
+    Submod,
     Sub,
     Func,
     Other,
@@ -569,9 +578,19 @@ struct UseStmt {
     module: String,
     only: bool,
     map: Vec<(String, String)>,
+    /// host association: PRIVATE entities visible
+    host: bool,
 }
 
-type TypeDefs = HashMap<String, (Option<String>, Vec<(String, Decl)>)>;
+#[derive(Debug, Clone, Default)]
+struct TypeDef {
+    ext: Option<String>,
+    comps: Vec<(String, Decl)>,
+    /// defining module (PRIVATE components visible only there)
+    module: Option<String>,
+}
+
+type TypeDefs = HashMap<String, TypeDef>;
 
 #[derive(Debug)]
 struct Unit {
@@ -589,7 +608,8 @@ struct Unit {
     first_exec: Option<usize>,
     contains: Option<usize>,
     end: Option<usize>,
-    returns: Vec<(usize, Ret)>,
+    /// RETURN statements with names shadowed by enclosing BLOCK / ASSOCIATE
+    returns: Vec<(usize, Ret, Vec<String>)>,
     entries: Vec<(usize, String, Vec<String>)>,
     decls: HashMap<String, Decl>,
     implicit: Vec<Option<Ty>>,
@@ -599,6 +619,12 @@ struct Unit {
     in_spec: bool,
     func_like: HashSet<String>,
     idents: HashSet<String>,
+    access: HashMap<String, bool>,
+    default_private: bool,
+    /// separate module procedure (MODULE SUBROUTINE/FUNCTION)
+    sep: bool,
+    /// open BLOCK / ASSOCIATE / SELECT constructs: (is BLOCK, local names)
+    constructs: Vec<(bool, Vec<String>)>,
 }
 
 fn default_implicit() -> Vec<Option<Ty>> {
@@ -632,6 +658,10 @@ impl Unit {
             in_spec: true,
             func_like: HashSet::new(),
             idents: HashSet::new(),
+            access: HashMap::new(),
+            default_private: false,
+            sep: false,
+            constructs: vec![],
         }
     }
 
@@ -667,6 +697,7 @@ struct Header {
     result: Option<String>,
     ty: Option<Ty>,
     pure_: bool,
+    sep: bool,
 }
 
 fn parse_args(after: &str) -> (Vec<String>, usize) {
@@ -693,6 +724,7 @@ fn parse_header(ns: &str) -> Option<Header> {
         result: None,
         ty: None,
         pure_: false,
+        sep: false,
     };
     if let Some(r) = ns.strip_prefix("PROGRAM") {
         return Some(h(Kind::Program, ident(r)));
@@ -700,8 +732,8 @@ fn parse_header(ns: &str) -> Option<Header> {
     if ns.starts_with("BLOCKDATA") {
         return Some(h(Kind::Other, "BLOCKDATA"));
     }
-    if ns.starts_with("SUBMODULE(") {
-        return Some(h(Kind::Module, "SUBMODULE"));
+    if let Some(r) = ns.strip_prefix("SUBMODULE(") {
+        return Some(h(Kind::Submod, ident(r)));
     }
     if let Some(r) = ns.strip_prefix("MODULEPROCEDURE") {
         return Some(h(Kind::Other, ident(r)));
@@ -709,6 +741,7 @@ fn parse_header(ns: &str) -> Option<Header> {
     let mut s = ns;
     let mut ty = None;
     let mut pure_ = false;
+    let mut sep = false;
     'outer: loop {
         for kw in ["RECURSIVE", "NON_RECURSIVE", "PURE", "IMPURE", "ELEMENTAL", "MODULE"] {
             if let Some(r) = s.strip_prefix(kw) {
@@ -717,6 +750,9 @@ fn parse_header(ns: &str) -> Option<Header> {
                 }
                 if kw == "IMPURE" {
                     pure_ = false;
+                }
+                if kw == "MODULE" {
+                    sep = true;
                 }
                 s = r;
                 continue 'outer;
@@ -753,7 +789,7 @@ fn parse_header(ns: &str) -> Option<Header> {
     let (args, used) = parse_args(after);
     let tail = &after[used..];
     let result = tail.find("RESULT(").map(|p| ident(&tail[p + 7..]).to_string());
-    Some(Header { kind, name: name.to_string(), args, result, ty, pure_ })
+    Some(Header { kind, name: name.to_string(), args, result, ty, pure_, sep })
 }
 
 fn is_unit_end(ns: &str) -> bool {
@@ -867,7 +903,7 @@ fn parse_use(ns: &str) -> Option<UseStmt> {
             None => map.push((item.to_string(), item.to_string())),
         }
     }
-    Some(UseStmt { module, only, map })
+    Some(UseStmt { module, only, map, host: false })
 }
 
 /// Apply a specification statement. Returns true if it contained IMPLICIT.
@@ -992,6 +1028,30 @@ fn apply_spec(u: &mut Unit, ns: &str, ctx: &Ctx) -> bool {
         }
         return false;
     }
+    // procedure (pointer) declarations: never data
+    if let Some(rest) = ns.strip_prefix("PROCEDURE") {
+        let rest = if rest.starts_with('(') { &rest[match_paren(rest, 0) + 1..] } else { rest };
+        let ents = rest.find("::").map_or(rest, |p| &rest[p + 2..]);
+        for e in split_top(ents, b',') {
+            let n = ident(e);
+            if !n.is_empty() {
+                u.decl(n).external = true;
+            }
+        }
+        return false;
+    }
+    for (kw, p) in [("PRIVATE", true), ("PUBLIC", false)] {
+        if let Some(rest) = ns.strip_prefix(kw) {
+            let rest = rest.strip_prefix("::").unwrap_or(rest);
+            if rest.is_empty() {
+                u.default_private = p;
+            }
+            for n in names_after(rest) {
+                u.access.insert(n, p);
+            }
+            return false;
+        }
+    }
     if let Some(rest) = ns.strip_prefix("INTENT(") {
         let c = rest.find(')').unwrap_or(0);
         let out = &rest[..c] == "OUT";
@@ -1056,18 +1116,45 @@ fn apply_spec(u: &mut Unit, ns: &str, ctx: &Ctx) -> bool {
     false
 }
 
+/// Track BLOCK / ASSOCIATE / SELECT constructs and the names they introduce.
+fn scan_construct(u: &mut Unit, ns: &str) {
+    let id = ident(ns);
+    let body = match ns[id.len()..].strip_prefix(':') {
+        Some(r) if !id.is_empty() && !r.starts_with(':') => r,
+        _ => ns,
+    };
+    if body == "BLOCK" {
+        u.constructs.push((true, vec![]));
+    } else if let Some(kw) = ["ASSOCIATE(", "SELECTTYPE(", "SELECTRANK("].iter().find(|k| body.starts_with(**k)) {
+        let open = kw.len() - 1;
+        let inner = &body[open + 1..match_paren(body, open).max(open + 1)];
+        let names = split_top(inner, b',').into_iter().filter_map(|a| a.split_once("=>").map(|x| x.0.to_string())).collect();
+        u.constructs.push((false, names));
+    } else if body.starts_with("SELECTCASE(") {
+        u.constructs.push((false, vec![]));
+    } else if (ns.starts_with("ENDBLOCK") && !ns.starts_with("ENDBLOCKDATA")) || ns.starts_with("ENDASSOCIATE") || ns.starts_with("ENDSELECT") {
+        u.constructs.pop();
+    } else if matches!(u.constructs.last(), Some((true, _))) && (!has_top_eq(ns) || ns.contains("::")) {
+        if let Some(ents) = parse_typedecl(ns) {
+            u.constructs.last_mut().unwrap().1.extend(ents.into_iter().map(|e| e.name));
+        }
+    }
+}
+
 fn scan_exec(u: &mut Unit, si: usize, ns: &str) {
     let alt_ok = |r: &str| r.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_');
+    scan_construct(u, ns);
+    let shadow: Vec<String> = u.constructs.iter().flat_map(|c| c.1.iter().cloned()).collect();
     if !has_top_eq(ns) {
         if let Some(r) = ns.strip_prefix("RETURN") {
             if alt_ok(r) {
-                u.returns.push((si, Ret::Plain(r.to_string())));
+                u.returns.push((si, Ret::Plain(r.to_string()), shadow));
             }
         } else if ns.starts_with("IF(") {
             let c = match_paren(ns, 2);
             if let Some(r) = ns[c + 1..].strip_prefix("RETURN") {
                 if alt_ok(r) {
-                    u.returns.push((si, Ret::If { cond: ns[3..c].to_string(), alt: r.to_string() }));
+                    u.returns.push((si, Ret::If { cond: ns[3..c].to_string(), alt: r.to_string() }, shadow));
                 }
             }
         } else if let Some(r) = ns.strip_prefix("ENTRY") {
@@ -1129,16 +1216,24 @@ fn analyze(lines: &[String], form: Form, ctx: &Ctx) -> Analysis {
     let mut done: Vec<Unit> = Vec::new();
     let mut types: TypeDefs = HashMap::new();
     let mut iface = 0usize;
-    let mut in_type: Option<(String, Option<String>, Vec<(String, Decl)>, bool)> = None;
+    let mut ibody = 0usize;
+    // name, parent type, components, past CONTAINS, components PRIVATE by default
+    let mut in_type: Option<(String, Option<String>, Vec<(String, Decl)>, bool, bool)> = None;
     let mut next_id = 0;
     for (si, st) in stmts.iter().enumerate() {
         let ns = st.ns.as_str();
         if let Some(t) = in_type.as_mut() {
             if ns.starts_with("ENDTYPE") {
-                let (n, ext, comps, _) = in_type.take().unwrap();
-                types.insert(n, (ext, comps));
+                let (n, ext, mut comps, _, dp) = in_type.take().unwrap();
+                for c in &mut comps {
+                    c.1.private = Some(c.1.private.unwrap_or(dp));
+                }
+                let module = stack.iter().rev().find(|u| matches!(u.kind, Kind::Module | Kind::Submod)).map(|u| u.name.clone());
+                types.insert(n, TypeDef { ext, comps, module });
             } else if ns == "CONTAINS" {
                 t.3 = true;
+            } else if ns == "PRIVATE" && !t.3 {
+                t.4 = true;
             } else if !t.3 {
                 if let Some(ents) = parse_typedecl(ns) {
                     for e in ents {
@@ -1155,17 +1250,32 @@ fn analyze(lines: &[String], form: Form, ctx: &Ctx) -> Analysis {
                 iface -= 1;
             } else if is_iface_start(ns) {
                 iface += 1;
+            } else if let Some(h) = parse_header(ns).filter(|h| matches!(h.kind, Kind::Sub | Kind::Func)) {
+                // interface body: its name is a procedure (dummy procedure or external)
+                if ibody == 0 {
+                    if let Some(u) = stack.last_mut() {
+                        u.decl(&h.name).external = true;
+                    }
+                }
+                ibody += 1;
+            } else if ibody > 0 && is_unit_end(ns) {
+                ibody -= 1;
             }
             continue;
         }
         if let Some(h) = parse_header(ns) {
-            let parent = stack.last().map(|p| p.id);
-            let mut u = Unit::new(next_id, parent, h.kind, h.name, Some(si));
+            let parent = stack.last();
+            let mut u = Unit::new(next_id, parent.map(|p| p.id), h.kind, h.name, Some(si));
+            // implicit rules are inherited from the host
+            if let Some(p) = parent.filter(|p| p.implicit_seen) {
+                u.implicit = p.implicit.clone();
+            }
             next_id += 1;
             u.args = h.args;
             u.result = h.result;
             u.header_ty = h.ty;
             u.pure_ = h.pure_;
+            u.sep = h.sep;
             stack.push(u);
             continue;
         }
@@ -1196,7 +1306,7 @@ fn analyze(lines: &[String], form: Form, ctx: &Ctx) -> Analysis {
         if u.in_spec {
             if is_type_def(ns) {
                 let (n, ext) = type_def_head(ns);
-                in_type = Some((n, ext, vec![], false));
+                in_type = Some((n, ext, vec![], false, false));
                 continue;
             }
             match classify(ns, u) {
@@ -1243,17 +1353,13 @@ fn width_of(f: Form) -> usize {
     }
 }
 
-fn read_lines(p: &Path, form: Form) -> Vec<String> {
-    let raw = std::fs::read(p).unwrap_or_default();
-    src_lines(&String::from_utf8_lossy(&raw), form)
-}
-
-pub fn scan_globals(files: &[PathBuf], incdirs: &[PathBuf], width: usize) -> Globals {
+/// Modules and derived types of all sources (`(path, preprocessed text)`).
+pub fn scan_globals(srcs: &[(PathBuf, String)], incdirs: &[PathBuf], width: usize) -> Globals {
     let mut g = Globals::default();
-    for f in files {
+    for (f, text) in srcs {
         let form = form_of(f, width);
         let ctx = Ctx { dir: f.parent().map(Path::to_path_buf).unwrap_or_default(), incdirs, form, depth: 0 };
-        let a = analyze(&read_lines(f, form), form, &ctx);
+        let a = analyze(&src_lines(text, form), form, &ctx);
         g.types.extend(a.types);
         for u in a.units {
             if u.kind != Kind::Module {
@@ -1274,6 +1380,7 @@ fn module_vars(u: &Unit) -> Vec<(String, Decl)> {
         }
         let mut d = d.clone();
         d.ty = u.ty_of(n);
+        d.private = Some(u.access.get(n).copied().or(d.private).unwrap_or(u.default_private));
         if d.ty.is_some() {
             vars.push((n.clone(), d));
         }
@@ -1292,6 +1399,8 @@ struct TVar {
     array: bool,
     guards: Vec<String>,
     dims: Option<String>,
+    /// local name the expression starts from
+    root: String,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -1345,16 +1454,20 @@ pub struct Opts {
 struct Ex<'a> {
     types: &'a TypeDefs,
     assumed: usize,
+    /// module (or submodule ancestor) enclosing the traced unit
+    scope: Option<String>,
 }
 
 impl Ex<'_> {
+    /// Components accessible from `scope`.
     fn comps(&self, t: &str, depth: usize) -> Vec<(String, Decl)> {
-        let Some((ext, own)) = self.types.get(t) else { return vec![] };
-        let mut v = match ext {
+        let Some(td) = self.types.get(t) else { return vec![] };
+        let mut v = match &td.ext {
             Some(p) if depth < 4 => self.comps(p, depth + 1),
             _ => vec![],
         };
-        v.extend(own.iter().cloned());
+        let visible = td.module.is_none() || td.module == self.scope;
+        v.extend(td.comps.iter().filter(|c| visible || c.1.private != Some(true)).cloned());
         v
     }
 
@@ -1396,7 +1509,7 @@ impl Ex<'_> {
             None => dims,
         };
         let push = |out: &mut Vec<TVar>, expr: String, code: u8| {
-            out.push(TVar { label: label.clone(), expr, code, array, guards: g.clone(), dims: shown.clone() })
+            out.push(TVar { label: label.clone(), expr, code, array, guards: g.clone(), dims: shown.clone(), root: String::new() })
         };
         match ty {
             Ty::Int => push(out, e, 2),
@@ -1455,6 +1568,10 @@ fn candidates(u: &Unit, args: &[String], all: &HashMap<usize, &Unit>, g: &Global
         if d.dims.is_none() && u.func_like.contains(a) {
             continue;
         }
+        // separate module procedure: undeclared dummies take the interface's type
+        if u.sep && d.ty.is_none() {
+            continue;
+        }
         let entry = !d.intent_out;
         add(&mut out, a.clone(), a, d, u.ty_of(a), entry);
     }
@@ -1467,8 +1584,8 @@ fn candidates(u: &Unit, args: &[String], all: &HashMap<usize, &Unit>, g: &Global
     let parent = u.parent.and_then(|p| all.get(&p)).copied();
     let mut modules: Vec<UseStmt> = u.uses.clone();
     if let Some(p) = parent {
-        if p.kind == Kind::Module {
-            modules.push(UseStmt { module: p.name.clone(), only: false, map: vec![] });
+        if matches!(p.kind, Kind::Module | Kind::Submod) {
+            modules.push(UseStmt { module: p.name.clone(), only: false, map: vec![], host: true });
         } else {
             let mut names: Vec<&String> = p.decls.keys().chain(p.args.iter()).chain(p.commons.iter().map(|c| &c.1)).collect();
             names.sort();
@@ -1481,8 +1598,8 @@ fn candidates(u: &Unit, args: &[String], all: &HashMap<usize, &Unit>, g: &Global
             }
             modules.extend(p.uses.iter().cloned());
             if let Some(gp) = p.parent.and_then(|q| all.get(&q)) {
-                if gp.kind == Kind::Module {
-                    modules.push(UseStmt { module: gp.name.clone(), only: false, map: vec![] });
+                if matches!(gp.kind, Kind::Module | Kind::Submod) {
+                    modules.push(UseStmt { module: gp.name.clone(), only: false, map: vec![], host: true });
                 }
             }
         }
@@ -1503,6 +1620,9 @@ fn candidates(u: &Unit, args: &[String], all: &HashMap<usize, &Unit>, g: &Global
                 continue;
             }
             if let Some((_, d)) = vars.iter().find(|(n, _)| *n == remote) {
+                if d.private == Some(true) && !us.host {
+                    continue;
+                }
                 add(&mut out, format!("{}::{remote}", us.module), &local, d.clone(), d.ty.clone(), true);
             }
         }
@@ -1515,7 +1635,10 @@ fn traced(u: &Unit, args: &[String], res: &str, all: &HashMap<usize, &Unit>, g: 
     let mut exit = Vec::new();
     for c in candidates(u, args, all, g, unit_names) {
         let mut v = Vec::new();
-        ex.expand(c.label, c.name, &c.decl, &c.ty, &[], None, 0, &mut v);
+        ex.expand(c.label, c.name.clone(), &c.decl, &c.ty, &[], None, 0, &mut v);
+        for t in &mut v {
+            t.root = c.name.clone();
+        }
         if c.entry {
             entry.extend(v.iter().cloned());
         }
@@ -1525,9 +1648,13 @@ fn traced(u: &Unit, args: &[String], res: &str, all: &HashMap<usize, &Unit>, g: 
         let r = res.to_string();
         let d = u.decls.get(&r).cloned().unwrap_or_default();
         let hty = if r == u.result.clone().unwrap_or_else(|| u.name.clone()) { u.header_ty.clone() } else { None };
-        let ty = d.ty.clone().or(hty).or_else(|| u.ty_of(&r));
+        let ty = d.ty.clone().or(hty).or_else(|| if u.sep { None } else { u.ty_of(&r) });
         if let Some(ty) = ty {
-            ex.expand(format!("={r}"), r, &d, &ty, &[], None, 0, &mut exit);
+            let k = exit.len();
+            ex.expand(format!("={r}"), r.clone(), &d, &ty, &[], None, 0, &mut exit);
+            for t in &mut exit[k..] {
+                t.root = r.clone();
+            }
         }
     }
     (entry, exit)
@@ -1700,6 +1827,25 @@ fn insert_pos(lines: &[String], stmts: &[Stmt], si: usize) -> usize {
     p
 }
 
+/// Condition of a one-line free-form `IF (cond) RETURN`, as written (blanks kept).
+fn raw_if_cond(form: Form, lines: &[String], st: &Stmt) -> Option<String> {
+    if form != Form::Free || st.first != st.last {
+        return None;
+    }
+    let l = &lines[st.first];
+    let t = l[..comment_pos(l, None)].trim_start();
+    let t = t.trim_start_matches(|c: char| c.is_ascii_digit()).trim_start();
+    if !t.get(..2)?.eq_ignore_ascii_case("IF") {
+        return None;
+    }
+    let r = t[2..].trim_start();
+    if !r.starts_with('(') {
+        return None;
+    }
+    let c = match_paren(r, 0);
+    Some(r[1..c].trim().to_string())
+}
+
 fn form_comment(l: &str) -> bool {
     matches!(l.chars().next(), Some('C' | 'c' | '*'))
 }
@@ -1733,7 +1879,6 @@ pub fn instrument(
         local.params.extend(u.params.iter().map(|(k, v)| (k.clone(), *v)));
     }
     let globals = &local;
-    let ex = Ex { types: &types, assumed: opts.assumed_size };
     let all: HashMap<usize, &Unit> = a.units.iter().map(|u| (u.id, u)).collect();
     let unit_names: HashSet<String> = a.units.iter().map(|u| u.name.clone()).collect();
     let mut used_labels: HashSet<u32> = stmts.iter().filter_map(|s| s.label.as_deref()?.parse().ok()).collect();
@@ -1757,6 +1902,16 @@ pub fn instrument(
         }
         let (Some(anchor), Some(end)) = (u.anchor, u.end) else { continue };
         let res = u.result.clone().unwrap_or_else(|| u.name.clone());
+        let mut scope = None;
+        let mut p = u.parent;
+        while let Some(q) = p.and_then(|id| all.get(&id)) {
+            if matches!(q.kind, Kind::Module | Kind::Submod) {
+                scope = Some(q.name.clone());
+                break;
+            }
+            p = q.parent;
+        }
+        let ex = Ex { types: &types, assumed: opts.assumed_size, scope };
         let (ev, xv) = traced(u, &u.args, &res, &all, globals, &ex, &unit_names);
         let mut params = globals.params.clone();
         params.extend(u.params.iter().map(|(k, v)| (k.clone(), *v)));
@@ -1775,46 +1930,62 @@ pub fn instrument(
         after.entry(stmts[anchor].last).or_default().extend(rt_decls(form, multi));
         let exit_at = u.contains.unwrap_or(end);
         let entry_at = u.first_exec.unwrap_or(exit_at);
-        let mut eb = if multi { emit(form, None, "ZZRTEN=0") } else { vec![] };
-        eb.extend(trace_block(form, &u.name, 'E', &ev));
+        // ZZRTEN is written only by the tracing thread: safe if locals are static (-fno-automatic, -save)
+        let set_en = |k: usize| emit(form, None, &format!("IF(ZZRTLU.NE.0)ZZRTEN={k}"));
+        let mut eb = trace_block(form, &u.name, 'E', &ev);
+        if multi {
+            eb.extend(set_en(0));
+        }
         before.entry(insert_pos(&lines, stmts, entry_at)).or_default().extend(eb);
-        // exit block follows the entry point actually used
-        let mut xb = if multi { emit(form, None, "IF(ZZRTEN.EQ.0)THEN") } else { vec![] };
-        xb.extend(trace_block(form, &u.name, 'X', &xv));
 
+        let mut exvs = Vec::new();
         for (k, (si, ename, eargs)) in u.entries.iter().enumerate() {
             let st = &stmts[*si];
             let (eev, exv) = traced(u, eargs, ename, &all, globals, &ex, &unit_names);
             infos.push(info(ename, &[&eev, &exv]));
-            xb.extend(emit(form, None, &format!("ELSE IF(ZZRTEN.EQ.{})THEN", k + 1)));
-            xb.extend(trace_block(form, ename, 'X', &exv));
+            exvs.push(exv);
             let l = new_label();
             let mut out = emit(form, None, &format!("GOTO {l}"));
             out.extend(lines[st.first..=st.last].iter().cloned());
-            out.extend(emit(form, None, &format!("ZZRTEN={}", k + 1)));
             out.extend(trace_block(form, ename, 'E', &eev));
+            out.extend(set_en(k + 1));
             out.extend(emit(form, Some(&l), "CONTINUE"));
             replace.insert(st.first, (st.last, out));
         }
-        if multi {
-            xb.extend(emit(form, None, "ENDIF"));
-        }
+        // exit block follows the entry point actually used; names shadowed by
+        // an enclosing BLOCK / ASSOCIATE are left out
+        let exit_block = |shadow: &[String]| -> Vec<String> {
+            let keep = |v: &[TVar]| -> Vec<TVar> { v.iter().filter(|t| !shadow.contains(&t.root)).cloned().collect() };
+            let mut xb = if multi { emit(form, None, "IF(ZZRTEN.EQ.0)THEN") } else { vec![] };
+            xb.extend(trace_block(form, &u.name, 'X', &keep(&xv)));
+            for (k, (_, ename, _)) in u.entries.iter().enumerate() {
+                xb.extend(emit(form, None, &format!("ELSE IF(ZZRTEN.EQ.{})THEN", k + 1)));
+                xb.extend(trace_block(form, ename, 'X', &keep(&exvs[k])));
+            }
+            if multi {
+                xb.extend(emit(form, None, "ENDIF"));
+            }
+            xb
+        };
+        let xb = exit_block(&[]);
 
-        for (si, r) in &u.returns {
+        for (si, r, shadow) in &u.returns {
             let st = &stmts[*si];
             let lab = st.label.as_deref();
+            let xr = if shadow.is_empty() { xb.clone() } else { exit_block(shadow) };
             let mut out = Vec::new();
             match r {
                 Ret::Plain(alt) => {
                     if lab.is_some() {
                         out.extend(emit(form, lab, "CONTINUE"));
                     }
-                    out.extend(xb.clone());
+                    out.extend(xr);
                     out.extend(emit(form, None, &format!("RETURN {alt}")));
                 }
                 Ret::If { cond, alt } => {
+                    let cond = raw_if_cond(form, &lines, st).unwrap_or_else(|| cond.clone());
                     out.extend(emit(form, lab, &format!("IF({cond})THEN")));
-                    out.extend(xb.clone());
+                    out.extend(xr);
                     out.extend(emit(form, None, &format!("RETURN {alt}")));
                     out.extend(emit(form, None, "ENDIF"));
                 }
@@ -1826,7 +1997,7 @@ pub fn instrument(
         // skip unreachable exit block after a final unlabeled RETURN
         let prev_return = exit_at > 0
             && u.contains.is_none()
-            && u.returns.iter().any(|(si, r)| *si + 1 == exit_at && matches!(r, Ret::Plain(_)) && stmts[*si].label.is_none());
+            && u.returns.iter().any(|(si, r, _)| *si + 1 == exit_at && matches!(r, Ret::Plain(_)) && stmts[*si].label.is_none());
         if u.contains.is_none() && st.label.is_some() {
             let mut out = emit(form, st.label.as_deref(), "CONTINUE");
             out.extend(xb);
@@ -2031,23 +2202,30 @@ pub const RUNTIME: &str = "\
 ";
 
 /// Order sources so that modules are compiled before their users.
-/// Returns the ordered files and, per file, indices of files it depends on.
-pub fn module_order(files: &[PathBuf], width: usize) -> (Vec<PathBuf>, Vec<Vec<usize>>) {
+/// `texts[i]` holds the preprocessed variants of `files[i]` (one per flag set); their
+/// dependencies are merged. Returns the ordered files and, per file, indices of files it depends on.
+pub fn module_order(files: &[PathBuf], texts: &[Vec<String>], width: usize) -> (Vec<PathBuf>, Vec<Vec<usize>>) {
     let mut defs: HashMap<String, usize> = HashMap::new();
     let mut uses: Vec<Vec<String>> = Vec::new();
     for (i, f) in files.iter().enumerate() {
         let mut u = Vec::new();
         let form = form_of(f, width);
-        for st in statements(&read_lines(f, form), form) {
-            let ns = st.ns.as_str();
-            if let Some(r) = ns.strip_prefix("MODULE") {
-                if !r.starts_with("PROCEDURE") && !r.starts_with("SUBROUTINE") && !r.starts_with("FUNCTION") && !has_top_eq(ns) {
-                    defs.insert(ident(r).to_string(), i);
+        for text in &texts[i] {
+            for st in statements(&src_lines(text, form), form) {
+                let ns = st.ns.as_str();
+                if let Some(r) = ns.strip_prefix("MODULE") {
+                    if !r.starts_with("PROCEDURE") && !r.starts_with("SUBROUTINE") && !r.starts_with("FUNCTION") && !has_top_eq(ns) {
+                        defs.insert(ident(r).to_string(), i);
+                    }
+                } else if let Some(r) = ns.strip_prefix("SUBMODULE(") {
+                    u.push(ident(r).to_string());
+                } else if let Some(us) = parse_use(ns) {
+                    u.push(us.module);
                 }
-            } else if let Some(us) = parse_use(ns) {
-                u.push(us.module);
             }
         }
+        u.sort();
+        u.dedup();
         uses.push(u);
     }
     let mut order = Vec::new();
@@ -2179,7 +2357,7 @@ end module m
         assert!(blk.contains("'C',3_ZZRTK,INT(1,"));
         assert!(blk.contains("'M::TOTAL',1_ZZRTK,INT(1,"), "{blk}");
         assert!(!blk.contains("BUF"), "unused module var not traced");
-        assert!(t.contains("IF(Y>1.0_DP)THEN"));
+        assert!(t.contains("IF(y > 1.0_dp)THEN"));
         assert!(t.contains("implicit none\n      INTEGER*4 ZZRTON") || t.contains("subroutine step(x, y, p, c, f)\n      INTEGER*4 ZZRTON"));
     }
 
@@ -2197,13 +2375,81 @@ end module m
       END
 ";
         let (t, _) = run(src, Form::Fixed(72));
-        assert!(t.contains("      GOTO 99999\n      ENTRY B(X)\n      ZZRTEN=1\n      CALL ZZRTB('B','E')"), "{t}");
-        assert!(t.contains("99999 CONTINUE"));
+        assert!(t.contains("      GOTO 99999\n      ENTRY B(X)\n      CALL ZZRTB('B','E')"), "{t}");
+        assert!(t.contains("      IF(ZZRTLU.NE.0)ZZRTEN=1\n99999 CONTINUE"), "{t}");
         assert!(t.contains("'/C/OK',4_ZZRTK,INT(1,ZZRTK),INT(STORAGE_SIZE(MERGE(1,0,OK))/8,ZZRTK))"));
         assert!(!t.contains("RETURN \n      IF(ZZRTEN.EQ.0)THEN\n      CALL ZZRTB('A','X')\n      ENTRY"), "no dead exit after RETURN");
         // exit dispatches on the entry used
         assert!(t.contains("ELSE IF(ZZRTEN.EQ.1)THEN\n      CALL ZZRTB('B','X')"), "{t}");
-        assert!(t.contains("      ZZRTEN=0\n      CALL ZZRTB('A','E')"), "{t}");
+        assert!(t.contains("      IF(ZZRTLU.NE.0)ZZRTEN=0\n      X = X + 1"), "{t}");
+    }
+
+    #[test]
+    fn access_and_procedures() {
+        let m = "module m
+  implicit none
+  private
+  real, public :: pub
+  real :: hid
+  type, public :: t
+    real :: a
+    real, private :: b
+  end type
+end module
+";
+        let g = scan_globals(&[(PathBuf::from("m.f90"), m.to_string())], &[], 72);
+        let src = "subroutine s(x, f, g, h)
+  use m
+  type(t) :: x
+  interface
+    subroutine f(y)
+      real :: y
+    end subroutine
+  end interface
+  procedure(real) :: g
+  external h
+  call f(pub + hid)
+  call other(g, h)
+end subroutine
+";
+        let o = Opts { assumed_size: 1, runtime: false };
+        let r = instrument(src, Form::Free, "a", Path::new("."), &[], &g, &|_| true, &o).unwrap();
+        let t = r.text.replace("&\n     &", "");
+        assert!(t.contains("'X%A'") && !t.contains("X%B"), "private component: {t}");
+        assert!(t.contains("'M::PUB'") && !t.contains("M::HID"), "private module var: {t}");
+        for p in ["'F'", "'G'", "'H'"] {
+            assert!(!t.contains(p), "procedure dummy {p}: {t}");
+        }
+        // inside the module, private entities are visible
+        let src = format!("{}contains\nsubroutine s2(x)\n  type(t) :: x\n  x%a = hid\nend subroutine\nend module\n", m.replace("end module\n", ""));
+        let r = instrument(&src, Form::Free, "a", Path::new("."), &[], &Globals::default(), &|_| true, &o).unwrap();
+        let t = r.text.replace("&\n     &", "");
+        assert!(t.contains("'X%B'") && t.contains("'M::HID'"), "{t}");
+    }
+
+    #[test]
+    fn constructs_and_if_return() {
+        let src = "subroutine s(x, y, c)
+  real :: x, y(3)
+  character(*) :: c
+  associate (x => y(1))
+    if (x > 0) return
+  end associate
+  block
+    real :: y
+    y = 1
+    if (c == 'a  b') return
+  end block
+end subroutine
+";
+        let (t, _) = run(src, Form::Free);
+        let first = t.find("IF(x > 0)THEN").expect(&t);
+        let blk = &t[first..t.find("RETURN").unwrap()];
+        assert!(!blk.contains("ZZRTV('X'") && blk.contains("ZZRTV('Y'"), "associate shadows X: {blk}");
+        let second = t.find("IF(c == 'a  b')THEN").expect(&t);
+        let blk = &t[second..];
+        let blk = &blk[..blk.find("RETURN").unwrap()];
+        assert!(blk.contains("ZZRTV('X'") && !blk.contains("ZZRTV('Y'"), "block shadows Y: {blk}");
     }
 
     #[test]

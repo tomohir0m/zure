@@ -84,15 +84,17 @@ struct Cx<'a> {
     incs: Vec<PathBuf>,
     jobs: usize,
     width: usize,
+    /// preprocessed text per (compiler, flags, file)
+    pp: Mutex<HashMap<(String, Vec<String>, PathBuf), String>>,
 }
 
 impl<'a> Cx<'a> {
     fn new(cfg: &'a Config) -> Result<Self> {
         let all: Vec<String> = cfg.builds.iter().flat_map(|b| b.flags.iter().cloned()).collect();
         let width = fortran::fixed_width(&all);
-        let (files, deps) = fortran::module_order(&cfg.sources()?, width);
+        let srcs = cfg.sources()?;
         let mut incs = cfg.include_dirs();
-        for s in &files {
+        for s in &srcs {
             if let Some(p) = s.parent() {
                 if !incs.iter().any(|x| x == p) {
                     incs.push(p.to_path_buf());
@@ -104,7 +106,49 @@ impl<'a> Cx<'a> {
             .jobs
             .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2))
             .max(1);
-        Ok(Cx { cfg, files, deps, incs, jobs, width })
+        let mut cx = Cx { cfg, files: srcs, deps: vec![], incs, jobs, width, pp: Mutex::new(HashMap::new()) };
+        // module dependencies as seen by every build's preprocessor (#ifdef'd USE)
+        let texts: Vec<Vec<String>> = cx
+            .files
+            .iter()
+            .map(|p| {
+                let mut v: Vec<String> = cfg.builds.iter().filter_map(|b| cx.source(b, &b.flags, p).ok()).collect();
+                v.sort();
+                v.dedup();
+                v
+            })
+            .collect();
+        let (files, deps) = fortran::module_order(&cx.files, &texts, width);
+        cx.files = files;
+        cx.deps = deps;
+        Ok(cx)
+    }
+
+    /// Source text as the compiler sees it (preprocessed if it has directives).
+    fn source(&self, b: &Build, flags: &[String], p: &Path) -> Result<String> {
+        let raw = String::from_utf8_lossy(&std::fs::read(p)?).into_owned();
+        if !build::has_directives(&raw) {
+            return Ok(raw);
+        }
+        let cmd = self.cfg.compiler_cmd(&b.compiler);
+        let key = (cmd.clone(), flags.to_vec(), p.to_path_buf());
+        if let Some(t) = self.pp.lock().unwrap().get(&key) {
+            return Ok(t.clone());
+        }
+        let t = build::preprocess(&cmd, &self.cfg.preprocess_args(&b.compiler), flags, &self.incs, p)?;
+        self.pp.lock().unwrap().insert(key, t.clone());
+        Ok(t)
+    }
+
+    /// Modules and types as seen by build `b` with per-file flags.
+    fn globals(&self, b: &Build, file_flags: &[Vec<String>]) -> Result<Globals> {
+        let srcs = self
+            .files
+            .iter()
+            .enumerate()
+            .map(|(i, p)| Ok((p.clone(), self.source(b, &file_flags[i], p)?)))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(fortran::scan_globals(&srcs, &self.incs, self.width))
     }
 
     fn external(&self) -> bool {
@@ -272,6 +316,23 @@ fn wild(p: &str, s: &str) -> bool {
     m(&p, &s)
 }
 
+/// First flag that changes the ABI or object format and differs between two flag sets.
+fn abi_mismatch(a: &[String], b: &[String]) -> Option<String> {
+    const P: &[&str] = &[
+        "-fdefault-real-", "-fdefault-double-", "-fdefault-integer-", "-r8", "-r16", "-i8", "-i2",
+        "-real-size", "-integer-size", "-double-size", "-flto", "-ipo", "-fwhole-program",
+        "-fno-underscoring", "-fsecond-underscore", "-names", "-m32", "-m64", "-mcmodel",
+        "-fcoarray", "-coarray", "-fpack-derived", "-Mlarge_arrays", "-fsanitize",
+    ];
+    let abi = |f: &[String]| -> Vec<String> {
+        let mut v: Vec<String> = f.iter().filter(|x| P.iter().any(|p| x.starts_with(p))).cloned().collect();
+        v.sort();
+        v
+    };
+    let (x, y) = (abi(a), abi(b));
+    x.iter().find(|f| !y.contains(f)).or_else(|| y.iter().find(|f| !x.contains(f))).cloned()
+}
+
 /// Delta debugging: minimal subset for which `test` holds (test(all) must hold).
 fn ddmin(items: Vec<usize>, test: &mut dyn FnMut(&[usize]) -> Result<bool>) -> Result<Vec<usize>> {
     let mut c = items;
@@ -317,7 +378,6 @@ struct Traced {
 #[allow(clippy::too_many_arguments)]
 fn traced_exe(
     cx: &Cx,
-    globals: &Globals,
     b: &Build,
     instrument: &[bool],
     file_flags: &[Vec<String>],
@@ -326,19 +386,14 @@ fn traced_exe(
 ) -> Result<Traced> {
     let cfg = cx.cfg;
     let filt = |name: &str| cfg.locate.units.is_empty() || cfg.locate.units.iter().any(|p| wild(p, name));
-    let tc = cx.tc(b);
+    let globals = &cx.globals(b, file_flags)?;
     let mut units = Vec::new();
     let mut srcs = Vec::new();
     let mut first = true;
     for (i, p) in cx.files.iter().enumerate() {
         let mut text = None;
         if instrument[i] {
-            let raw = String::from_utf8_lossy(&std::fs::read(p)?).into_owned();
-            let src = if build::has_directives(&raw) {
-                build::preprocess(&tc.cmd, &cfg.preprocess_args(&b.compiler), &file_flags[i], &cx.incs, p)?
-            } else {
-                raw
-            };
+            let src = cx.source(b, &file_flags[i], p)?;
             let opts = Opts { assumed_size: cfg.locate.assumed_size, runtime: first };
             first = false;
             let dirp = p.parent().unwrap_or(Path::new("."));
@@ -467,6 +522,8 @@ pub fn locate(cfg: &Config, target: &str, sink: &Sink) -> Result<LocateReport> {
         rep.files_note = Some("different compilers: objects cannot be mixed, file search skipped".into());
     } else if cfg.locate.skip_files {
         rep.files_note = Some("skipped (locate.skip_files)".into());
+    } else if let Some(f) = abi_mismatch(&bb.flags, &tb.flags) {
+        rep.files_note = Some(format!("{f} differs between builds: objects cannot be mixed, file search skipped"));
     } else if verdict == Verdict::Zure && n > 1 {
         log("stage 1: file search (ddmin)".into());
         let tc = cx.tc(bb);
@@ -488,11 +545,20 @@ pub fn locate(cfg: &Config, target: &str, sink: &Sink) -> Result<LocateReport> {
                 (0..n).map(|i| if set.contains(&i) { ob[i].clone() } else { oa[i].clone() }).collect();
             let d = ldir.join("mix").join(k.to_string());
             let exe = d.join(exe_name());
-            link(&tc.cmd, if lt { &tb.flags } else { &bb.flags }, &objs, &cfg.project.link_flags, &exe)?;
-            let data = build::run(cfg, &exe, &d.join("run"), &tb.env)?;
-            let z = is_zure(&data);
+            // a mix that fails to link or run counts as "not reproduced"
+            let r = link(&tc.cmd, if lt { &tb.flags } else { &bb.flags }, &objs, &cfg.project.link_flags, &exe)
+                .and_then(|_| build::run(cfg, &exe, &d.join("run"), &tb.env));
             let names: Vec<String> = key.iter().map(|&i| rel(cfg, &cx.files[i])).collect();
-            sink(Ev::Log(format!("  [{}] -> {}", names.join(", "), if z { "ZURE" } else { "ok" })));
+            let z = match &r {
+                Ok(data) => is_zure(data),
+                Err(e) => {
+                    sink(Ev::Log(format!("  [{}] -> failed: {}", names.join(", "), e.to_string().lines().next().unwrap_or(""))));
+                    false
+                }
+            };
+            if r.is_ok() {
+                sink(Ev::Log(format!("  [{}] -> {}", names.join(", "), if z { "ZURE" } else { "ok" })));
+            }
             memo.insert((key, lt), z);
             Ok(z)
         };
@@ -500,9 +566,9 @@ pub fn locate(cfg: &Config, target: &str, sink: &Sink) -> Result<LocateReport> {
         if !test(&all, false)? {
             if test(&all, true)? {
                 link_target = true;
-                log("zure needs target link flags (runtime/FP environment)".into());
+                log("zure needs target link flags (runtime/FP environment, OpenMP)".into());
             } else {
-                rep.files_note = Some("zure not reproducible with mixed objects".into());
+                rep.files_note = Some("zure not reproducible with mixed objects (or they fail to link/run)".into());
             }
         }
         if rep.files_note.is_none() {
@@ -520,20 +586,19 @@ pub fn locate(cfg: &Config, target: &str, sink: &Sink) -> Result<LocateReport> {
 
     // ---- stage 2: subroutine trace
     log("stage 2: subroutine trace".into());
-    let globals = fortran::scan_globals(&cx.files, &cx.incs, cx.width);
     let culprit: Vec<bool> = cx.files.iter().map(|s| rep.files.contains(&rel(cfg, s))).collect();
     let mixed = same && !cx.external() && !rep.files.is_empty();
     let run_stage = |instr: &[bool], tag: &str| -> Result<(TraceResult, RunData, usize)> {
         let d = ldir.join(tag);
         let bflags: Vec<Vec<String>> = vec![bb.flags.clone(); n];
-        let base = traced_exe(&cx, &globals, bb, instr, &bflags, &bb.flags, &d.join("bexe"))?;
+        let base = traced_exe(&cx, bb, instr, &bflags, &bb.flags, &d.join("bexe"))?;
         let (tflags, lf) = if mixed {
             let f = (0..n).map(|i| if culprit[i] { tb.flags.clone() } else { bb.flags.clone() }).collect();
             (f, if link_target { &tb.flags } else { &bb.flags })
         } else {
             (vec![tb.flags.clone(); n], &tb.flags)
         };
-        let tgt = traced_exe(&cx, &globals, tb, instr, &tflags, lf, &d.join("texe"))?;
+        let tgt = traced_exe(&cx, tb, instr, &tflags, lf, &d.join("texe"))?;
         let units: HashMap<String, UnitInfo> = base.units.iter().map(|u| (u.name.clone(), u.clone())).collect();
         let nu = units.len();
         let (tr, tdata) = trace_pair(&cx, (&base.exe, bb), (&tgt.exe, tb), &d, &units, sink)?;

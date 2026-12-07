@@ -18,7 +18,7 @@ A TUI tool that builds and runs the same Fortran program with several compilers 
 - Root-cause search (`locate`)
   1. File search: links objects built with baseline / target flags together and finds the minimal set of sources causing the drift by delta debugging (ddmin)
   2. Subroutine trace: instruments the sources automatically, records arguments, COMMON, module variables and host variables at entry and exit, and finds the first call that drifts
-- Supports fixed-form FORTRAN 77 (COMMON, INCLUDE, implicit typing, statement functions, ENTRY, labeled RETURN/END) through modern Fortran (modules, derived types, `allocatable`/`pointer`/`optional`, `contains`). `.F`/`.F90` files containing `#ifdef` are preprocessed first. `;`-separated statements and wide fixed form (`-ffixed-line-length-N`, `-132`, `-extend-source [N]`, `-Mextend` in the build flags) are handled
+- Supports fixed-form FORTRAN 77 (COMMON, INCLUDE, implicit typing, statement functions, ENTRY, labeled RETURN/END) through modern Fortran (modules, derived types, `allocatable`/`pointer`/`optional`, `contains`). `.F`/`.F90` files containing `#ifdef` are preprocessed first, with each build's flags (module order and type information too). `;`-separated statements and wide fixed form (`-ffixed-line-length-N`, `-132`, `-extend-source [N]`, `-Mextend` in the build flags) are handled
 - Works with OpenMP (master thread only is recorded) and MPI (one file per rank)
 - Compiled objects are cached by content hash, and independent files are compiled in parallel
 
@@ -148,13 +148,14 @@ skip_files = false
 
 ## How locate works
 
-- When baseline and target are built directly with the same compiler, objects with different flags are linked together and ddmin finds the minimal set of files reproducing the drift. Cases caused only by link-time flags (FTZ/DAZ etc.) are detected as well
+- When baseline and target are built directly with the same compiler, objects with different flags are linked together and ddmin finds the minimal set of files reproducing the drift. Cases caused only by link-time flags (FTZ/DAZ etc.) are detected as well. Skipped when the builds differ in ABI-changing flags (`-fdefault-real-8`, `-r8`, `-i8`, `-flto`, ...); mixes that fail to link or run count as not reproducing
 - Entry/exit recording is inserted into each `SUBROUTINE` / `FUNCTION` / `ENTRY` of those files (`PURE`/`ELEMENTAL` excluded; the original sources are not modified)
   - No `USE` or extra files: the code connects through `COMMON` and external subroutines. The runtime is appended to an instrumented file (it uses F2008 intrinsics such as `STORAGE_SIZE`, `TRANSFER` and `NEWUNIT=`)
   - Names are `ZZRT*` and the unit number comes from `NEWUNIT=`. Traced builds drop `-std=` / `-pedantic` / `-Werror`
 - What is recorded
   - Real, integer, complex and logical arguments (`intent(out)` at exit only), COMMON variables, function results
   - Module variables in use (`USE`/`ONLY`/renames resolved), host variables referenced by internal procedures
+  - `PRIVATE` module variables and components only inside their module; names shadowed by `BLOCK` / `ASSOCIATE` / `SELECT TYPE` are skipped at a `RETURN` inside them
   - Derived types expanded into numeric components (including `EXTENDS`, two levels deep)
   - `allocatable` / `pointer` / `optional` recorded after checking `ALLOCATED` / `ASSOCIATED` / `PRESENT`
   - The first `assumed_size` elements of assumed-size arrays (`*`)
@@ -162,16 +163,21 @@ skip_files = false
 - The first drifting record is reported
   - Drift at exit: the cause is inside that subroutine
   - Drift at entry: the cause is a value computed earlier by the caller
+  - A difference at entry is ignored if the same call's exit (and every record in between) matches: the value was not used (output-only argument, uninitialized work array)
 - Both the first bit difference and the first point beyond tolerance are shown
 - If instrumentation makes the drift vanish (a heisenbug from changed optimization), zure retries with the culprit files left uninstrumented and shows the drift at the calls into them
 
 The instrumented source can be inspected with `zure instrument <file>`. Work files and the compile cache live in `.zure/`.
+
+`cargo test` includes end-to-end tests that instrument, build and run `tests/corpus` and run `locate` on the examples (`ZURE_TEST_FC` selects the compiler; skipped if none is found).
 
 ## Limitations
 
 - File search (stage 1) runs only for direct builds where baseline and target use the same compiler
 - Inside OpenMP parallel regions, only the master thread's calls are recorded
 - Character, procedure pointers and `CLASS(*)` are not recorded
+- `MODULE PROCEDURE` bodies of separate module procedures are not instrumented
+- An input argument that differs at entry and is then read is reported at entry, even when it is uninitialized memory
 
 ## Demos
 

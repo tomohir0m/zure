@@ -216,31 +216,47 @@ fn same_shape(a: &Event, b: &Event) -> Option<String> {
 }
 
 /// Pass 1: first record whose digests differ.
+///
+/// A difference at a call's entry is held back: if the matching exit (and everything
+/// in between) agrees, the differing input was never used (output-only argument,
+/// uninitialized work array) and the scan goes on.
 pub fn digest_scan(base: &Path, tgt: &Path, rank: usize) -> Result<(Option<u64>, Option<String>, u64)> {
     let mut ra = Reader::open(&find_trace(base, rank))?;
     let mut rb = Reader::open(&find_trace(tgt, rank))?;
     let mut rec = 0u64;
+    let mut depth = 0usize;
+    // (call depth, record) of held-back entry differences
+    let mut pend: Vec<(usize, u64)> = Vec::new();
     loop {
         let (a, b) = match (ra.next()?, rb.next()?) {
             (Some(a), Some(b)) => (a, b),
-            (None, None) => return Ok((None, None, rec)),
+            (None, None) => return Ok((pend.first().map(|p| p.1), None, rec)),
             _ => {
                 let d = (!(ra.limited || rb.limited)).then(|| format!("trace length differs after {rec} records"));
-                return Ok((None, d, rec));
+                return Ok((pend.first().map(|p| p.1), d, rec));
             }
         };
         rec += 1;
         if let Some(d) = same_shape(&a, &b) {
-            return Ok((Some(rec), Some(format!("record {rec}: {d}")), rec));
+            return Ok((Some(pend.first().map_or(rec, |p| p.1)), Some(format!("record {rec}: {d}")), rec));
         }
-        for (x, y) in a.vars.iter().zip(&b.vars) {
-            let differ = match (&x.data, &y.data) {
-                (Data::Digest(p), Data::Digest(q)) => p != q,
-                (Data::Full { bytes: p, .. }, Data::Full { bytes: q, .. }) => p != q,
-                _ => true,
-            };
+        let differ = a.vars.iter().zip(&b.vars).any(|(x, y)| match (&x.data, &y.data) {
+            (Data::Digest(p), Data::Digest(q)) => p != q,
+            (Data::Full { bytes: p, .. }, Data::Full { bytes: q, .. }) => p != q,
+            _ => true,
+        });
+        if a.tag == 'E' {
             if differ {
-                return Ok((Some(rec), None, rec));
+                pend.push((depth, rec));
+            }
+            depth += 1;
+        } else {
+            depth = depth.saturating_sub(1);
+            if differ {
+                return Ok((Some(pend.first().map_or(rec, |p| p.1)), None, rec));
+            }
+            if pend.last().is_some_and(|p| p.0 == depth) {
+                pend.pop();
             }
         }
     }
@@ -260,6 +276,19 @@ pub fn compare(
     let mut res = TraceResult::default();
     let mut calls: HashMap<String, u64> = HashMap::new();
     let mut stack: Vec<(String, u64)> = Vec::new();
+    let mut pend: Vec<(usize, Option<Hit>, Option<Hit>)> = Vec::new();
+    // earliest held-back hits win; true once a significant difference is fixed
+    fn commit(res: &mut TraceResult, pend: &mut Vec<(usize, Option<Hit>, Option<Hit>)>) -> bool {
+        for (_, f, s) in pend.drain(..) {
+            if res.first_diff.is_none() {
+                res.first_diff = f;
+            }
+            if res.first_significant.is_none() {
+                res.first_significant = s;
+            }
+        }
+        res.first_significant.is_some()
+    }
     loop {
         let (a, b) = match (ra.next()?, rb.next()?) {
             (None, None) => break,
@@ -375,14 +404,21 @@ pub fn compare(
                     stack: st,
                 }
             };
-            if res.first_diff.is_none() {
-                if let Some(f) = fd {
-                    res.first_diff = Some(mk(f, &stack));
+            let fh = fd.map(|f| mk(f, &stack));
+            let sh = sig.map(|s| mk(s, &stack));
+            let dirty = fh.is_some() || sh.is_some();
+            if a.tag == 'E' && dirty {
+                // held back until the matching exit (see digest_scan)
+                pend.push((stack.len(), fh, sh));
+            } else if a.tag == 'X' && !dirty {
+                if pend.last().is_some_and(|p| p.0 + 1 == stack.len()) {
+                    pend.pop();
                 }
-            }
-            if let Some(s) = sig {
-                res.first_significant = Some(mk(s, &stack));
-                break;
+            } else if dirty {
+                pend.push((stack.len(), fh, sh));
+                if commit(&mut res, &mut pend) {
+                    break;
+                }
             }
         }
         if a.tag == 'E' {
@@ -390,6 +426,9 @@ pub fn compare(
         } else {
             stack.pop();
         }
+    }
+    if res.first_significant.is_none() {
+        commit(&mut res, &mut pend);
     }
     res.truncated = ra.limited || rb.limited;
     Ok(res)
@@ -448,5 +487,40 @@ mod tests {
         assert_eq!((h.unit.as_str(), h.at.as_str(), h.index.as_str()), ("CALC", "exit", "[2]"));
         assert_eq!(h.stack, vec!["MAIN2#1".to_string(), "CALC#1".to_string()]);
         assert_eq!(index_str(3, 4, true, None), "[2].im");
+    }
+
+    #[test]
+    fn unused_entry_difference() {
+        let dir = std::env::temp_dir().join(format!("zure_tr2_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // W differs on entry (garbage); kept unless CALC's exit differs too
+        let mk = |p: &str, w: f64, out: f64, y: f64, mode: i32| {
+            let mut b = Vec::new();
+            ev(&mut b, mode, b'E', "MAIN2", &[]);
+            ev(&mut b, mode, b'E', "CALC", &[("W", 1, &[w])]);
+            ev(&mut b, mode, b'X', "CALC", &[("W", 1, &[out])]);
+            ev(&mut b, mode, b'E', "NEXT", &[("Y", 1, &[1.0])]);
+            ev(&mut b, mode, b'X', "NEXT", &[("Y", 1, &[y])]);
+            ev(&mut b, mode, b'X', "MAIN2", &[]);
+            std::fs::write(dir.join(p), b).unwrap();
+        };
+        let tol = Tol { abs: 0.0, rel: 1e-10, ulp: 0, f32: false, auto_abs: false };
+        let pa = dir.join("a");
+        let pb = dir.join("b");
+        mk("a", 7.0, 5.0, 2.0, 1);
+        mk("b", -3.0, 5.0, 2.5, 1);
+        assert_eq!(digest_scan(&pa, &pb, 0).unwrap().0, Some(5));
+        mk("a", 7.0, 5.0, 2.0, 2);
+        mk("b", -3.0, 5.0, 2.5, 2);
+        let h = compare(&pa, &pb, 0, &HashMap::new(), 0, &tol).unwrap().first_significant.unwrap();
+        assert_eq!((h.unit.as_str(), h.at.as_str()), ("NEXT", "exit"));
+        // exit differs too: the entry difference is reported
+        mk("a", 7.0, 5.0, 2.0, 1);
+        mk("b", -3.0, 6.0, 2.0, 1);
+        assert_eq!(digest_scan(&pa, &pb, 0).unwrap().0, Some(2));
+        mk("a", 7.0, 5.0, 2.0, 2);
+        mk("b", -3.0, 6.0, 2.0, 2);
+        let h = compare(&pa, &pb, 0, &HashMap::new(), 0, &tol).unwrap().first_significant.unwrap();
+        assert_eq!((h.unit.as_str(), h.at.as_str()), ("CALC", "entry"));
     }
 }
