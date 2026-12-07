@@ -2,6 +2,8 @@
 
 > **zure** (ズレ) — a forensic numerical drift detector for Fortran.
 
+[English](README.en.md)
+
 同じFortranプログラムを複数のコンパイラ・最適化オプションでビルド・実行し、数値結果のズレを検出して、どのファイル・どのサブルーチンの何回目の呼び出しでズレ始めたかまで特定するTUIツールです。
 
 ## 特徴
