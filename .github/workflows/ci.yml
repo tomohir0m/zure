@@ -17,13 +17,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: mamba-org/setup-micromamba@v2
-        with:
-          environment-name: lf
-          create-args: lfortran
-          condarc: |
-            channels: [conda-forge]
-      - shell: bash -el {0}
-        run: |
-          lfortran --version
+      - run: |
+          $CONDA/bin/conda create -y -q -p $HOME/lf -c conda-forge --override-channels lfortran
+          echo "ZURE_TEST_LFORTRAN=$HOME/lf/bin/lfortran" >> $GITHUB_ENV
+      - run: |
+          $ZURE_TEST_LFORTRAN --version
           cargo test --locked --test e2e lfortran_locate -- --nocapture
