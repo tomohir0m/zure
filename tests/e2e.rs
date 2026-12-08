@@ -138,8 +138,10 @@ fn record_diff() {
 /// LFortran writes stream files in text mode there.
 #[test]
 fn lfortran_locate() {
-    let lf = std::env::var("ZURE_TEST_LFORTRAN").unwrap_or_else(|_| "lfortran".into());
+    let set = std::env::var("ZURE_TEST_LFORTRAN").ok();
+    let lf = set.clone().unwrap_or_else(|| "lfortran".into());
     let found = Command::new(&lf).arg("--version").output().is_ok_and(|o| o.status.success());
+    assert!(found || set.is_none(), "ZURE_TEST_LFORTRAN={lf} not found");
     if !found || cfg!(windows) {
         eprintln!("skipped: no LFortran (or Windows)");
         return;
