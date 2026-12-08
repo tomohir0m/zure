@@ -20,7 +20,14 @@ struct BRow {
     label: String,
     status: String,
     result: Option<BuildResult>,
+    /// result is from the previous run
+    stale: bool,
 }
+
+/// Scrollable panes, in Tab order.
+const VALUES: usize = 0;
+const LOCATE: usize = 1;
+const LOG: usize = 2;
 
 struct App {
     cfg: Arc<Config>,
@@ -32,7 +39,14 @@ struct App {
     noise: f64,
     rx: Receiver<Ev>,
     sink: Sink,
-    scroll: u16,
+    focus: usize,
+    /// top line, last max top and page height per pane
+    scroll: [u16; 3],
+    max: [u16; 3],
+    page: [u16; 3],
+    /// log follows its tail
+    follow: bool,
+    quit_armed: bool,
     tick: usize,
 }
 
@@ -59,7 +73,7 @@ impl App {
             .map(|i| {
                 let label = cfg.label(i);
                 let result = prev.as_ref().and_then(|p| p.builds.iter().find(|b| b.label == label).cloned());
-                BRow { label, status: String::new(), result }
+                BRow { label, status: String::new(), result, stale: false }
             })
             .collect();
         let mut state = TableState::default();
@@ -74,7 +88,12 @@ impl App {
             busy: None,
             rx,
             sink,
-            scroll: 0,
+            focus: LOCATE,
+            scroll: [0; 3],
+            max: [0; 3],
+            page: [1; 3],
+            follow: true,
+            quit_armed: false,
             tick: 0,
         }
     }
@@ -93,14 +112,24 @@ impl App {
         self.state.selected().unwrap_or(0)
     }
 
+    fn busy_note(&mut self) -> bool {
+        match self.busy.clone() {
+            Some(b) => {
+                self.log(format!("busy: {b}"));
+                true
+            }
+            None => false,
+        }
+    }
+
     fn run(&mut self) {
-        if self.busy.is_some() {
+        if self.busy_note() {
             return;
         }
         self.busy = Some("run".into());
         for r in &mut self.rows {
             r.status = "queued".into();
-            r.result = None;
+            r.stale = r.result.is_some();
         }
         self.log("run: start".into());
         let (cfg, sink) = (self.cfg.clone(), self.sink.clone());
@@ -111,7 +140,7 @@ impl App {
     }
 
     fn locate(&mut self) {
-        if self.busy.is_some() {
+        if self.busy_note() {
             return;
         }
         let i = self.sel();
@@ -122,7 +151,7 @@ impl App {
         let label = self.rows[i].label.clone();
         self.busy = Some(format!("locate {label}"));
         self.rows[i].status = "locating".into();
-        self.scroll = 0;
+        self.scroll[LOCATE] = 0;
         let (cfg, sink) = (self.cfg.clone(), self.sink.clone());
         std::thread::spawn(move || match engine::locate(&cfg, &label, &sink) {
             Ok(r) => {
@@ -159,13 +188,12 @@ impl App {
                     if let Some(r) = self.rows.iter_mut().find(|r| r.label == b.label) {
                         r.status.clear();
                         r.result = Some(b);
+                        r.stale = false;
                     }
                 }
                 Ev::Noise(n) => self.noise = n,
                 Ev::Locate(rep) => {
-                    for l in report::locate_text(&rep).lines() {
-                        self.logs.push(l.to_string());
-                    }
+                    self.scroll[LOCATE] = 0;
                     self.locates.insert(rep.target.clone(), rep);
                 }
                 Ev::Done(err) => {
@@ -178,6 +206,9 @@ impl App {
                         if r.result.is_some() || r.status == "locating" {
                             r.status.clear();
                         }
+                    }
+                    if self.rows.iter().any(|r| r.stale) {
+                        self.log("grey rows: results from the previous run".into());
                     }
                 }
             }
@@ -211,19 +242,53 @@ impl App {
         self.draw_table(f, table);
         let [left, right] =
             Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).areas(detail);
-        self.draw_values(f, left);
-        self.draw_locate(f, right);
+        let r = &self.rows[self.sel()];
+        let title = format!(" {} ", r.label);
+        self.pane(f, left, VALUES, title, self.values_lines(), false);
+        self.pane(f, right, LOCATE, " locate ".into(), self.locate_lines(), true);
+        let text: Vec<Line> = self.logs.iter().map(|l| Line::raw(l.clone())).collect();
+        self.pane(f, logs, LOG, " log ".into(), text, false);
 
-        let h = logs.height.saturating_sub(2) as usize;
-        let start = self.logs.len().saturating_sub(h);
-        let text: Vec<Line> = self.logs[start..].iter().map(|l| Line::raw(l.as_str())).collect();
-        f.render_widget(Paragraph::new(text).block(Block::bordered().title(" log ")), logs);
+        let help = if self.quit_armed {
+            Line::from(" press q again to quit: running work is abandoned").style(Style::new().fg(Color::Yellow))
+        } else {
+            Line::from(" r run   l locate   p report   ↑↓ select   Tab focus   PgUp/PgDn/Home/End scroll   q quit")
+                .style(Style::new().fg(Color::DarkGray))
+        };
+        f.render_widget(help, keys);
+    }
 
-        f.render_widget(
-            Line::from(" r run   l locate   p report   ↑↓ select   PgUp/PgDn scroll   q quit")
-                .style(Style::new().fg(Color::DarkGray)),
-            keys,
-        );
+    /// Render a bordered, scrollable pane; clamps its scroll to the content.
+    fn pane(&mut self, f: &mut Frame, area: Rect, i: usize, title: String, lines: Vec<Line<'static>>, wrap: bool) {
+        let (w, h) = (area.width.saturating_sub(2), area.height.saturating_sub(2));
+        let mut p = Paragraph::new(lines);
+        if wrap {
+            p = p.wrap(Wrap { trim: false });
+        }
+        let n = u16::try_from(p.line_count(w)).unwrap_or(u16::MAX);
+        self.max[i] = n.saturating_sub(h);
+        self.page[i] = h.saturating_sub(1).max(1);
+        if i == LOG && self.follow {
+            self.scroll[i] = self.max[i];
+        }
+        self.scroll[i] = self.scroll[i].min(self.max[i]);
+        let mut b = Block::bordered().title(title);
+        if self.focus == i {
+            b = b.border_style(Style::new().fg(Color::Yellow));
+        }
+        if self.max[i] > 0 {
+            b = b.title_bottom(Line::from(format!(" {}/{} ", self.scroll[i] + h.min(n), n)).right_aligned());
+        }
+        f.render_widget(p.block(b).scroll((self.scroll[i], 0)), area);
+    }
+
+    fn scroll_by(&mut self, d: i32) {
+        let i = self.focus;
+        let v = (self.scroll[i] as i32 + d).clamp(0, self.max[i] as i32) as u16;
+        self.scroll[i] = v;
+        if i == LOG {
+            self.follow = v >= self.max[i];
+        }
     }
 
     fn draw_table(&mut self, f: &mut Frame, area: Rect) {
@@ -252,9 +317,11 @@ impl App {
                     format!("{} {}", SPIN[self.tick % 4], r.status)
                 };
                 let vcell = match v {
+                    Some(v) if r.stale => Cell::from(v.text()).style(Style::new().fg(Color::DarkGray)),
                     Some(v) => Cell::from(v.text()).style(vcolor(v)),
                     None => Cell::from(""),
                 };
+                let row_style = if r.stale { Style::new().fg(Color::DarkGray) } else { Style::new() };
                 Row::new(vec![
                     Cell::from(r.label.clone()),
                     Cell::from(st).style(Style::new().fg(Color::Yellow)),
@@ -264,6 +331,7 @@ impl App {
                     Cell::from(nd),
                     vcell,
                 ])
+                .style(row_style)
             })
             .collect();
         let w = self.rows.iter().map(|r| r.label.len()).max().unwrap_or(10).max(10) as u16;
@@ -287,12 +355,15 @@ impl App {
         f.render_stateful_widget(t, area, &mut self.state);
     }
 
-    fn draw_values(&self, f: &mut Frame, area: Rect) {
+    fn values_lines(&self) -> Vec<Line<'static>> {
         let r = &self.rows[self.sel()];
-        let mut lines: Vec<Line> = Vec::new();
+        let mut lines: Vec<Line<'static>> = Vec::new();
         match &r.result {
             None => lines.push(Line::raw("no result")),
             Some(b) => {
+                if r.stale {
+                    lines.push(Line::raw("previous run").fg(Color::DarkGray));
+                }
                 if let Some(e) = &b.error {
                     lines.extend(e.lines().map(|l| Line::raw(l.to_string()).fg(Color::Magenta)));
                 }
@@ -320,17 +391,12 @@ impl App {
                 }
             }
         }
-        f.render_widget(
-            Paragraph::new(lines)
-                .block(Block::bordered().title(format!(" {} ", r.label)))
-                .scroll((self.scroll, 0)),
-            area,
-        );
+        lines
     }
 
-    fn draw_locate(&self, f: &mut Frame, area: Rect) {
+    fn locate_lines(&self) -> Vec<Line<'static>> {
         let r = &self.rows[self.sel()];
-        let text: Vec<Line> = match self.locates.get(&r.label) {
+        match self.locates.get(&r.label) {
             Some(l) => report::locate_text(l)
                 .lines()
                 .map(|s| {
@@ -345,14 +411,7 @@ impl App {
                 })
                 .collect(),
             None => vec![Line::raw("press l to locate the origin of the zure").fg(Color::DarkGray)],
-        };
-        f.render_widget(
-            Paragraph::new(text)
-                .wrap(Wrap { trim: false })
-                .block(Block::bordered().title(" locate "))
-                .scroll((self.scroll, 0)),
-            area,
-        );
+        }
     }
 }
 
@@ -380,21 +439,35 @@ fn main_loop(term: &mut DefaultTerminal, app: &mut App) -> Result<()> {
             continue;
         }
         let n = app.rows.len();
+        if matches!(k.code, KeyCode::Char('q') | KeyCode::Esc) {
+            if app.busy.is_none() || app.quit_armed {
+                return Ok(());
+            }
+            app.quit_armed = true;
+            continue;
+        }
+        app.quit_armed = false;
+        let page = app.page[app.focus] as i32;
         match k.code {
-            KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
             KeyCode::Char('r') => app.run(),
-            KeyCode::Char('l') | KeyCode::Enter => app.locate(),
+            KeyCode::Char('l') => app.locate(),
             KeyCode::Char('p') => app.report(),
             KeyCode::Down | KeyCode::Char('j') => {
                 app.state.select(Some((app.sel() + 1) % n));
-                app.scroll = 0;
+                app.scroll[VALUES] = 0;
+                app.scroll[LOCATE] = 0;
             }
             KeyCode::Up | KeyCode::Char('k') => {
                 app.state.select(Some((app.sel() + n - 1) % n));
-                app.scroll = 0;
+                app.scroll[VALUES] = 0;
+                app.scroll[LOCATE] = 0;
             }
-            KeyCode::PageDown => app.scroll = app.scroll.saturating_add(5),
-            KeyCode::PageUp => app.scroll = app.scroll.saturating_sub(5),
+            KeyCode::Tab => app.focus = (app.focus + 1) % 3,
+            KeyCode::BackTab => app.focus = (app.focus + 2) % 3,
+            KeyCode::PageDown => app.scroll_by(page),
+            KeyCode::PageUp => app.scroll_by(-page),
+            KeyCode::Home => app.scroll_by(-(u16::MAX as i32)),
+            KeyCode::End => app.scroll_by(u16::MAX as i32),
             _ => {}
         }
     }

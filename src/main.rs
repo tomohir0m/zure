@@ -63,8 +63,28 @@ fn stderr_sink(quiet: bool) -> Sink {
 fn main() {
     if let Err(e) = real_main() {
         eprintln!("error: {e:#}");
+        if own_console() {
+            eprintln!("press Enter to close");
+            let _ = std::io::stdin().read_line(&mut String::new());
+        }
         std::process::exit(2);
     }
+}
+
+/// Started by double-click: the console closes with the process.
+#[cfg(windows)]
+fn own_console() -> bool {
+    extern "system" {
+        fn GetConsoleProcessList(list: *mut u32, n: u32) -> u32;
+    }
+    let mut ids = [0u32; 2];
+    // SAFETY: the buffer holds `n` entries
+    unsafe { GetConsoleProcessList(ids.as_mut_ptr(), 2) == 1 }
+}
+
+#[cfg(not(windows))]
+fn own_console() -> bool {
+    false
 }
 
 fn real_main() -> Result<()> {
