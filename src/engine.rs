@@ -420,11 +420,16 @@ fn traced_exe(
     let mut first = true;
     let mut hash = 0xcbf29ce484222325u64;
     let mut probes = 0;
+    // LFortran: NEWUNIT outside the main program's file fails to link
+    let lfortran = {
+        let c = cfg.compiler_cmd(&b.compiler);
+        family(&c, &build::compiler_version(&c)) == "lfortran"
+    };
     for (i, p) in cx.files.iter().enumerate() {
         let mut text = None;
         if instrument[i] {
             let src = cx.source(b, &file_flags[i], p)?;
-            let opts = Opts { assumed_size: cfg.locate.assumed_size, runtime: first, probe: probe.map(String::from) };
+            let opts = Opts { assumed_size: cfg.locate.assumed_size, runtime: first, probe: probe.map(String::from), newunit: !lfortran };
             first = false;
             let dirp = p.parent().unwrap_or(Path::new("."));
             let r = fortran::instrument(&src, fortran::form_of(p, cx.width), &rel(cfg, p), dirp, &cx.incs, globals, &filt, &opts)?;
@@ -497,43 +502,50 @@ fn trace_pair(cx: &Cx, base: (&Path, &Build), tgt: (&Path, &Build), dir: &Path, 
     Ok((r, tdata))
 }
 
+/// Compiler family from the command name, else from its version text (wrappers: mpif90, ftn, h5fc).
+pub fn family(cmd: &str, version: &str) -> &'static str {
+    let stem = Path::new(cmd).file_stem().and_then(|s| s.to_str()).unwrap_or(cmd).to_ascii_lowercase();
+    let v = version.lines().next().unwrap_or("").to_ascii_lowercase();
+    let of = |t: &str| -> Option<&'static str> {
+        if t.contains("lfortran") {
+            Some("lfortran")
+        } else if t.contains("gfortran") || t.starts_with("gcc") || t.contains("gnu fortran") {
+            Some("gfortran")
+        } else if t.contains("flang") {
+            Some("flang")
+        } else if t.contains("ifx") || t.contains("ifort") || t.contains("intel") {
+            Some("ifx")
+        } else if t.contains("nvfortran") || t.starts_with("pgf") || t.contains("nvidia") {
+            Some("nvfortran")
+        } else {
+            None
+        }
+    };
+    of(&stem).or_else(|| of(&v)).unwrap_or("")
+}
+
 /// Flags that commonly restore reproducibility, per compiler family.
 fn fix_candidates(cmd: &str, version: &str, tflags: &[String]) -> Vec<String> {
-    let stem = Path::new(cmd).file_stem().and_then(|s| s.to_str()).unwrap_or(cmd).to_ascii_lowercase();
-    // wrappers (mpif90, ftn, h5fc): family from the version text
-    let v = version.lines().next().unwrap_or("").to_ascii_lowercase();
-    let name = if ["gfortran", "gcc", "flang", "ifx", "ifort", "nvfortran", "pgf"].iter().any(|k| stem.contains(k)) {
-        stem
-    } else if v.contains("gnu fortran") {
-        "gfortran".into()
-    } else if v.contains("flang") {
-        "flang".into()
-    } else if v.contains("ifx") || v.contains("ifort") || v.contains("intel") {
-        "ifx".into()
-    } else if v.contains("nvfortran") || v.contains("pgf") || v.contains("nvidia") {
-        "nvfortran".into()
-    } else {
-        stem
-    };
-    let fast = tflags.iter().any(|f| f.contains("fast-math") || f == "-Ofast");
-    let v: Vec<&str> = if name.contains("gfortran") || name.starts_with("gcc") {
-        let mut v = vec!["-ffp-contract=off", "-fno-tree-vectorize"];
-        if fast {
-            v.extend(["-fno-associative-math", "-fno-reciprocal-math", "-fno-fast-math"]);
+    let fast = tflags.iter().any(|f| f.contains("fast-math") || f == "-Ofast" || f == "--fast");
+    let v: Vec<&str> = match family(cmd, version) {
+        "gfortran" => {
+            let mut v = vec!["-ffp-contract=off", "-fno-tree-vectorize"];
+            if fast {
+                v.extend(["-fno-associative-math", "-fno-reciprocal-math", "-fno-fast-math"]);
+            }
+            v
         }
-        v
-    } else if name.contains("flang") {
-        let mut v = vec!["-ffp-contract=off"];
-        if fast {
-            v.push("-fno-fast-math");
+        "flang" => {
+            let mut v = vec!["-ffp-contract=off"];
+            if fast {
+                v.push("-fno-fast-math");
+            }
+            v
         }
-        v
-    } else if name.starts_with("ifx") || name.starts_with("ifort") {
-        vec!["-fp-model=precise", "-no-fma", "-no-vec"]
-    } else if name.starts_with("nvfortran") || name.starts_with("pgf") {
-        vec!["-Mnofma", "-Kieee", "-Mnovect"]
-    } else {
-        vec![]
+        "ifx" => vec!["-fp-model=precise", "-no-fma", "-no-vec"],
+        "nvfortran" => vec!["-Mnofma", "-Kieee", "-Mnovect"],
+        "lfortran" if fast => vec!["--no-fast-math"],
+        _ => vec![],
     };
     v.into_iter().filter(|c| !tflags.iter().any(|f| f == c)).map(String::from).collect()
 }
@@ -1026,6 +1038,8 @@ mod tests {
         assert_eq!(f("/opt/bin/ftn", "ifx (IFX) 2024.1.0")[0], "-fp-model=precise");
         assert_eq!(f("gfortran-13", "")[0], "-ffp-contract=off");
         assert!(f("mpif90", "").is_empty());
+        assert_eq!(fix_candidates("lfortran", "", &["--fast".into()]), vec!["--no-fast-math"]);
+        assert_eq!(family("mpif90", "LFortran version: 0.69.0"), "lfortran");
     }
 
     #[test]

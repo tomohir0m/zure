@@ -12,3 +12,18 @@ jobs:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y gfortran
       - run: cargo test --locked
+
+  lfortran:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-name: lf
+          create-args: lfortran
+          condarc: |
+            channels: [conda-forge]
+      - shell: bash -el {0}
+        run: |
+          lfortran --version
+          cargo test --locked --test e2e lfortran_locate -- --nocapture

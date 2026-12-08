@@ -133,3 +133,42 @@ fn record_diff() {
     let out = diff("a2", "b2");
     assert!(out.contains("→ first zure: flux.f, subroutine CALC_FLUX (call #3, exit)"), "{out}");
 }
+
+/// `zure locate` with LFortran (`ZURE_TEST_LFORTRAN`, default `lfortran`). Not on Windows:
+/// LFortran writes stream files in text mode there.
+#[test]
+fn lfortran_locate() {
+    let lf = std::env::var("ZURE_TEST_LFORTRAN").unwrap_or_else(|_| "lfortran".into());
+    let found = Command::new(&lf).arg("--version").output().is_ok_and(|o| o.status.success());
+    if !found || cfg!(windows) {
+        eprintln!("skipped: no LFortran (or Windows)");
+        return;
+    }
+    let d = tmp("lfortran");
+    copy_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/legacy"), &d);
+    let toml = format!(
+        r#"[project]
+name = "legacy-lf"
+sources = ["main.f", "flux.f", "update.f"]
+outputs = ["stdout"]
+
+[[build]]
+label = "lf"
+compiler = "{lf}"
+flags = ["--fixed-form", "--implicit-interface", "--implicit-typing"]
+baseline = true
+
+[[build]]
+label = "lf-fast"
+compiler = "{lf}"
+flags = ["--fixed-form", "--implicit-interface", "--implicit-typing", "--fast"]
+
+[compare]
+rel_tol = 1e-10
+"#
+    );
+    std::fs::write(d.join("zure.toml"), toml).unwrap();
+    let out = sh(zure().args(["locate", "lf-fast"]).current_dir(&d));
+    assert!(out.contains("subroutine CALC_FLUX"), "{out}");
+    assert!(out.contains("✓ fix: add --no-fast-math to flux.f"), "{out}");
+}

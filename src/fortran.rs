@@ -1451,6 +1451,8 @@ pub struct Opts {
     pub runtime: bool,
     /// Unit whose top-level loops get a trace record after them.
     pub probe: Option<String>,
+    /// Open the trace with NEWUNIT (else: first free unit from 987654; LFortran)
+    pub newunit: bool,
 }
 
 struct Ex<'a> {
@@ -1732,8 +1734,10 @@ fn digest(form: Form, t: &TVar) -> Vec<String> {
         3 => format!(",INT(MAX(STORAGE_SIZE({e})/64,1),ZZRTK)"),
         _ => String::new(),
     };
+    // explicit SIZE: LFortran sizes an array-mold TRANSFER wrongly without it
     let call = |src: &str, cnt: &str, mode: u8| {
-        format!("CALL {rt}(TRANSFER({src},{mold}),INT({cnt}*(STORAGE_SIZE({e})/{unit}),ZZRTK){k},{mode}_ZZRTK)")
+        let n = format!("INT({cnt}*(STORAGE_SIZE({e})/{unit}),ZZRTK)");
+        format!("CALL {rt}(TRANSFER({src},{mold},{n}),{n}{k},{mode}_ZZRTK)")
     };
     let rank = t.dims.as_deref().map(|d| split_top(d, b',').len()).unwrap_or(0);
     let named = t.array && (1..=9).contains(&rank) && e.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_');
@@ -2253,9 +2257,23 @@ pub fn instrument(
         i += 1;
     }
     if opts.runtime {
-        out.push_str(RUNTIME);
+        out.push_str(&runtime(opts.newunit));
     }
     Ok(Instrumented { text: out, units: infos, probes: nprobes })
+}
+
+/// Trace runtime, optionally without NEWUNIT.
+pub fn runtime(newunit: bool) -> String {
+    if newunit {
+        return RUNTIME.to_string();
+    }
+    RUNTIME
+        .replacen("      INTEGER MODE, LU, L, ST, I\n", "      INTEGER MODE, LU, L, ST, I\n      LOGICAL OP\n", 1)
+        .replacen(
+            "         OPEN(NEWUNIT=LU,",
+            "         LU = 987654\n   12    INQUIRE (UNIT=LU, OPENED=OP)\n         IF (OP) THEN\n            LU = LU + 1\n            GOTO 12\n         ENDIF\n         OPEN(UNIT=LU,",
+            1,
+        )
 }
 
 /// Trace runtime. Valid as both fixed and free form, F77 names, no modules.
@@ -2483,7 +2501,7 @@ mod tests {
 
     fn run(src: &str, form: Form) -> (String, Vec<UnitInfo>) {
         let g = Globals::default();
-        let o = Opts { assumed_size: 1, runtime: false, probe: None };
+        let o = Opts { assumed_size: 1, runtime: false, probe: None, newunit: true };
         let r = instrument(src, form, "a", Path::new("."), &[], &g, &|_| true, &o).unwrap();
         // join continuation lines
         assert!(r.text.lines().all(|l| form == Form::Free || l.chars().count() <= 72), "fixed-form line too long");
@@ -2493,7 +2511,7 @@ mod tests {
 
     fn probe(src: &str, form: Form, unit: &str) -> String {
         let g = Globals::default();
-        let o = Opts { assumed_size: 1, runtime: false, probe: Some(unit.into()) };
+        let o = Opts { assumed_size: 1, runtime: false, probe: Some(unit.into()), newunit: true };
         let r = instrument(src, form, "a", Path::new("."), &[], &g, &|_| true, &o).unwrap();
         r.text.replace("&\n     &", "").replace("\n     &", "")
     }
@@ -2622,9 +2640,9 @@ end module
         assert!(t.contains("CALL ZZRTD(ZZRTW,0_ZZRTK,1_ZZRTK,1_ZZRTK)"), "{t}");
         assert!(t.contains("ZZRS1=65536
       DO ZZRT1=LBOUND(U,1),UBOUND(U,1),ZZRS1"), "{t}");
-        assert!(t.contains("CALL ZZRTD(TRANSFER((/U(ZZRT1:MIN(ZZRT1+ZZRS1-1,UBOUND(U,1)))/),ZZRTW),"), "{t}");
+        assert!(t.contains("CALL ZZRTD(TRANSFER((/U(ZZRT1:MIN(ZZRT1+ZZRS1-1,UBOUND(U,1)))/),ZZRTW,INT(SIZE(U(ZZRT1:"), "{t}");
         assert!(t.contains("CALL ZZRTV('N',2_ZZRTK,INT(1,ZZRTK),INT(STORAGE_SIZE(N)/8,ZZRTK))"));
-        assert!(t.contains("CALL ZZRTC(TRANSFER(N,ZZRTY),INT(1*(STORAGE_SIZE(N)/8),ZZRTK),3_ZZRTK)"), "{t}");
+        assert!(t.contains("CALL ZZRTC(TRANSFER(N,ZZRTY,INT(1*(STORAGE_SIZE(N)/8),ZZRTK)),INT(1*(STORAGE_SIZE(N)/8),ZZRTK),3_ZZRTK)"), "{t}");
         assert!(t.contains("'F',1_ZZRTK,INT(SIZE(F(1:(1)+0))"), "assumed size slice");
         assert!(t.contains("      IF(N.LE.0)THEN"));
         assert!(t.contains("100   CONTINUE"));
@@ -2734,7 +2752,7 @@ end module
   call other(g, h)
 end subroutine
 ";
-        let o = Opts { assumed_size: 1, runtime: false, probe: None };
+        let o = Opts { assumed_size: 1, runtime: false, probe: None, newunit: true };
         let r = instrument(src, Form::Free, "a", Path::new("."), &[], &g, &|_| true, &o).unwrap();
         let t = r.text.replace("&\n     &", "");
         assert!(t.contains("'X%A'") && !t.contains("X%B"), "private component: {t}");
@@ -2835,7 +2853,7 @@ end subroutine
       END
 ";
         let g = Globals::default();
-        let o = Opts { assumed_size: 1, runtime: false, probe: None };
+        let o = Opts { assumed_size: 1, runtime: false, probe: None, newunit: true };
         let r = instrument(src, Form::Fixed(72), "a", &dir, &[], &g, &|_| true, &o).unwrap();
         assert!(r.text.contains("INCLUDE 'imp.inc'
       INTEGER*4 ZZRTON"), "{}", r.text);
@@ -2853,7 +2871,9 @@ end subroutine
 
     #[test]
     fn runtime_columns() {
-        for l in RUNTIME.lines() {
+        let r = runtime(false);
+        assert!(!r.contains("NEWUNIT") && r.contains("OPEN(UNIT=LU,"), "{r}");
+        for l in RUNTIME.lines().chain(r.lines()) {
             assert!(l.chars().count() <= 72, "{l}");
         }
     }

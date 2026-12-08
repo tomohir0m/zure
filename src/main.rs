@@ -115,7 +115,7 @@ fn real_main() -> Result<()> {
             let text = String::from_utf8_lossy(&std::fs::read(&file)?).into_owned();
             let g = fortran::scan_globals(&[(file.clone(), text.clone())], &[], width);
             let dir = file.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-            let o = fortran::Opts { assumed_size: 1, runtime: true, probe: probe.map(|p| p.to_ascii_uppercase()) };
+            let o = fortran::Opts { assumed_size: 1, runtime: true, probe: probe.map(|p| p.to_ascii_uppercase()), newunit: true };
             let r = fortran::instrument(&text, fortran::form_of(&file, width), &file.to_string_lossy(), &dir, &[], &g, &|_| true, &o)?;
             print!("{}", r.text);
             Ok(())
