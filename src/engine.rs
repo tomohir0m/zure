@@ -425,6 +425,9 @@ fn traced_exe(
         let c = cfg.compiler_cmd(&b.compiler);
         family(&c, &build::compiler_version(&c)) == "lfortran"
     };
+    if lfortran && cfg!(windows) {
+        bail!("LFortran on Windows writes stream files in text mode, which corrupts traces: run locate/record on Linux or macOS");
+    }
     for (i, p) in cx.files.iter().enumerate() {
         let mut text = None;
         if instrument[i] {

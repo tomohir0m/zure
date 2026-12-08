@@ -178,7 +178,7 @@ fn init(path: &PathBuf) -> Result<()> {
     if srcs.is_empty() {
         srcs.push("\"src/*.f90\"".into());
     }
-    let mut comps: Vec<&str> = ["gfortran", "flang-new", "flang", "ifx", "nvfortran"]
+    let mut comps: Vec<&str> = ["gfortran", "flang-new", "flang", "ifx", "nvfortran", "lfortran"]
         .into_iter()
         .filter(|c| which(c))
         .collect();
@@ -187,11 +187,15 @@ fn init(path: &PathBuf) -> Result<()> {
     }
     let mut builds = String::new();
     let c0 = comps[0];
-    builds += &format!("[[build]]\ncompiler = \"{c0}\"\nflags = [\"-O0\"]\nbaseline = true\n\n");
-    builds += &format!("[[build]]\ncompiler = \"{c0}\"\nflags = [\"-O2\"]\n\n");
-    builds += &format!("[[build]]\ncompiler = \"{c0}\"\nflags = [\"-O3\", \"-ffast-math\"]\n\n");
+    // LFortran ignores -O: its default build and --fast
+    let sets: &[&str] = if c0 == "lfortran" { &["", "\"--fast\""] } else { &["\"-O0\"", "\"-O2\"", "\"-O3\", \"-ffast-math\""] };
+    for (k, f) in sets.iter().enumerate() {
+        let base = if k == 0 { "baseline = true\n" } else { "" };
+        builds += &format!("[[build]]\ncompiler = \"{c0}\"\nflags = [{f}]\n{base}\n");
+    }
     for c in &comps[1..] {
-        builds += &format!("[[build]]\ncompiler = \"{c}\"\nflags = [\"-O2\"]\n\n");
+        let f = if *c == "lfortran" { "" } else { "\"-O2\"" };
+        builds += &format!("[[build]]\ncompiler = \"{c}\"\nflags = [{f}]\n\n");
     }
     let name = std::env::current_dir()?
         .file_name()

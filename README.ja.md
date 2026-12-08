@@ -174,12 +174,23 @@ fix_flags = []                       # 試すフラグ（省略時はコンパ�
 | ✗ ZURE | ノイズを超えるズレ、または出力構造の違い |
 | ! failed | ビルド・実行失敗 |
 
+## 浮動小数点値の扱い
+
+出力とトレースの比較では次のように扱います。
+
+- `NaN` 同士は等しいとみなします（符号・ペイロードは問いません）。`NaN` と数値はズレ（誤差無限大）です
+- `±Inf` は同じ符号の無限大と等しく、有限値との比較では相対誤差が無限大になります
+- `-0.0` と `+0.0` は等しいとみなします（ダイジェストでも符号を畳み込みます）
+- ULP 距離はビット列の順序で数え、ゼロをまたぐ場合や非正規数も連続して数えます（`compare.precision` で `f64` / `f32`）
+- 非正規数のゼロ化（FTZ/DAZ）：`auto_abs` が有効なら、列（トレースでは変数）の最大値 × `rel_tol` 未満の差は許容し、トレースでは両方が最小正規数未満の組も許容します。リンク時の FTZ/DAZ 設定だけが原因のズレはファイル探索で報告します
+- テキスト出力では `NaN`・`Inf`・`Infinity`（大文字小文字不問）、`D` 指数、文字のない指数（`1.0-100`）を読みます。トレース中の `REAL(10)` / `REAL(16)` はビット単位で比較します
+
 ## 原因特定の仕組み
 
 - 基準と対象が同じコンパイラで直接ビルドする場合、フラグ違いのオブジェクトを混ぜてリンクし、ddmin でズレを再現するファイルの最小集合を求めます。リンク時フラグだけが原因（FTZ/DAZ など）の場合も判別します。ABI を変えるフラグ（`-fdefault-real-8`・`-r8`・`-i8`・`-flto` など）がビルド間で異なる場合は行いません。リンクや実行に失敗した組み合わせは「再現しない」として扱います
 - 該当ファイルの `SUBROUTINE` / `FUNCTION` / `ENTRY` に入口・出口の記録処理を挿入します（`PURE`/`ELEMENTAL` は除外し、元のソースは変更しません）
   - `USE` や追加ファイルは使わず、`COMMON` と外部サブルーチンで接続します。ランタイムは計装したファイルの末尾に追加します（F2008 の組み込み関数 `STORAGE_SIZE`・`TRANSFER`・`NEWUNIT=` などを使用します）
-  - 名前は `ZZRT*`、装置番号は `NEWUNIT=` で確保します。計装ビルドでは `-std=` / `-pedantic` / `-Werror` を外します
+  - 名前は `ZZRT*`、装置番号は `NEWUNIT=` で確保します（LFortran では 987654 以降の空き番号）。計装ビルドでは `-std=` / `-pedantic` / `-Werror` を外します
 - 記録対象は次のとおりです
   - 実数・整数・複素数・論理型の引数（`intent(out)` は出口のみ）、COMMON 変数、関数の戻り値
   - 使用しているモジュール変数（`USE`/`ONLY`/別名を解決）、内部手続きが参照するホスト変数
@@ -195,11 +206,22 @@ fix_flags = []                       # 試すフラグ（省略時はコンパ�
 - 最初のビット差と、許容誤差を初めて超えた地点の両方を表示します
 - 計装でズレが消えた場合（最適化が変わるハイゼンバグ）は、原因ファイルを計装せず周辺だけを計装して再試行し、その呼び出し境界でズレを示します
 - ループ探索：サブルーチンの内部でズレた場合、その最上位の `DO` ループ（ブロック `DO`・ラベル付き `DO`・終端の共有・`!$omp end parallel do` の後）の直後に記録を追加します。記録するのはサブルーチンの変数と、ループ内で代入されるローカル変数で、入口でも記録します。原因の呼び出しだけを全値で記録し、ズレている値が変化した最初のループを報告するので、使われない入力や未初期化の作業配列は報告しません。記録はループの外に置くので、ループのベクトル化は保たれます
-- 対処フラグの検証：原因ファイル（または原因サブルーチンのファイル）だけを「対象のフラグ＋候補フラグ」で作り直し、ほかはそのままで実行して判定します。単独で効くフラグがなければ全部をまとめて試し、ddmin で効く最小の組に絞ります。`project.build` を使う場合はビルド全体にフラグを足します。候補は gfortran が `-ffp-contract=off`・`-fno-tree-vectorize`（fast-math 時は `-fno-associative-math`・`-fno-reciprocal-math`・`-fno-fast-math` も）、flang が `-ffp-contract=off`、ifx/ifort が `-fp-model=precise`・`-no-fma`・`-no-vec`、nvfortran が `-Mnofma`・`-Kieee`・`-Mnovect` です
+- 対処フラグの検証：原因ファイル（または原因サブルーチンのファイル）だけを「対象のフラグ＋候補フラグ」で作り直し、ほかはそのままで実行して判定します。単独で効くフラグがなければ全部をまとめて試し、ddmin で効く最小の組に絞ります。`project.build` を使う場合はビルド全体にフラグを足します。候補は gfortran が `-ffp-contract=off`・`-fno-tree-vectorize`（fast-math 時は `-fno-associative-math`・`-fno-reciprocal-math`・`-fno-fast-math` も）、flang が `-ffp-contract=off`、ifx/ifort が `-fp-model=precise`・`-no-fma`・`-no-vec`、nvfortran が `-Mnofma`・`-Kieee`・`-Mnovect`、LFortran が `--no-fast-math`（`--fast` 時）です
 
 計装後のソースは `zure instrument <file>` で確認できます。作業ファイルとコンパイルキャッシュは `.zure/` に置かれます。
 
-`cargo test` には、`tests/corpus` を計装・ビルド・実行し、サンプルで `locate` を走らせる E2E テストが含まれます（コンパイラは `ZURE_TEST_FC` で指定します。見つからない場合はスキップします）。
+`cargo test` には、`tests/corpus` を計装・ビルド・実行し、サンプルで `locate` を走らせる E2E テストが含まれます（コンパイラは `ZURE_TEST_FC`、LFortran のコマンドは `ZURE_TEST_LFORTRAN` で指定します。見つからない場合はスキップします）。
+
+## 対応する Fortran
+
+zure はプログラムが使う組み込み手続きや IEEE モジュールには依存しません。コンパイラが通すものはそのままビルド・比較できます。関係するのは、計装が解析できる構文と記録できる型です。
+
+- ソース：固定形式（`.f`・`.for`・`.ftn`・`.f77`・`.fpp`。72 桁、`-ffixed-line-length-*`・`-extend-source`・`-Mextend` で拡張）と自由形式。`INCLUDE`・`#include`・`#ifdef`（コンパイラのプリプロセッサ経由）、継続行、`;` 区切りの文
+- 計装するユニット：外部 `SUBROUTINE` / `FUNCTION`、`ENTRY`、モジュール手続き、内部手続き、型束縛手続き、サブモジュールで `MODULE SUBROUTINE` / `MODULE FUNCTION` と宣言した分離モジュール手続き。`RECURSIVE` は対象、`PURE` / `ELEMENTAL` は対象外。主プログラムと `BLOCK DATA` は計装しません
+- 扱える構文：`COMMON`、`IMPLICIT` による型宣言、モジュール（`USE`・`ONLY`・別名・`PRIVATE`）、サブモジュール、`BLOCK`、`ASSOCIATE`、`SELECT TYPE` / `SELECT RANK` / `SELECT CASE`、複数の `RETURN`、`DO CONCURRENT`、OpenMP 指示文
+- 記録する型：任意の種別の `REAL`・`COMPLEX`、`INTEGER`（1・2・4・8 バイト）、`LOGICAL`、それらを成分に持つ派生型。スカラーと配列（明示形状・形状引継ぎ・割付け・ポインタ・大きさ引継ぎ）。`CHARACTER`、手続きポインタ、`CLASS(*)` は記録しません
+- 挿入するランタイムは F2003/F2008 の機能を使います：`GET_ENVIRONMENT_VARIABLE`、`STORAGE_SIZE`、`TRANSFER`、ストリーム入出力、`NEWUNIT=`（LFortran では 987654 以降の空き装置番号）
+- コンパイラ：gfortran・flang・ifx/ifort・nvfortran・LFortran は既知（プリプロセス・修正フラグ）。その他のコマンドも `[compilers.*]` の設定で使えます。LFortran は固定形式に `--fixed-form`、FORTRAN 77 のコードには通常 `--implicit-interface --implicit-typing` が必要です。LFortran での `locate` / `record` は Linux と macOS で動作します（Windows 版はストリームファイルをテキストモードで書くため）
 
 ## 制限
 

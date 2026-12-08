@@ -174,12 +174,23 @@ fix_flags = []                       # flags to try (default: per compiler)
 | ✗ ZURE | drift beyond noise, or different output structure |
 | ! failed | build or run failed |
 
+## Floating-point values
+
+How values are compared, in outputs and in traces:
+
+- `NaN` equals `NaN` (any sign or payload); `NaN` against a number is a drift with infinite error
+- `±Inf` equals the same infinity; infinity against a finite value has infinite relative error
+- `-0.0` and `+0.0` are equal (digests fold the sign too)
+- ULP distance is counted on the ordered bit patterns, across zero and through subnormals, in `f64` or `f32` (`compare.precision`)
+- Subnormals flushed to zero (FTZ/DAZ): with `auto_abs`, a value below the column's (or variable's) scale × `rel_tol` passes, and in traces a pair of values both below the smallest normal number passes. Drift caused only by link-time FTZ/DAZ settings is reported by the file search
+- Text outputs: `NaN`, `Inf`, `Infinity` (any case), `D` exponents and exponents without a letter (`1.0-100`) are read. `REAL(10)` / `REAL(16)` in traces are compared bitwise
+
 ## How locate works
 
 - When baseline and target are built directly with the same compiler, objects with different flags are linked together and ddmin finds the minimal set of files reproducing the drift. Cases caused only by link-time flags (FTZ/DAZ etc.) are detected as well. Skipped when the builds differ in ABI-changing flags (`-fdefault-real-8`, `-r8`, `-i8`, `-flto`, ...); mixes that fail to link or run count as not reproducing
 - Entry/exit recording is inserted into each `SUBROUTINE` / `FUNCTION` / `ENTRY` of those files (`PURE`/`ELEMENTAL` excluded; the original sources are not modified)
   - No `USE` or extra files: the code connects through `COMMON` and external subroutines. The runtime is appended to an instrumented file (it uses F2008 intrinsics such as `STORAGE_SIZE`, `TRANSFER` and `NEWUNIT=`)
-  - Names are `ZZRT*` and the unit number comes from `NEWUNIT=`. Traced builds drop `-std=` / `-pedantic` / `-Werror`
+  - Names are `ZZRT*` and the unit number comes from `NEWUNIT=` (LFortran: the first free unit from 987654). Traced builds drop `-std=` / `-pedantic` / `-Werror`
 - What is recorded
   - Real, integer, complex and logical arguments (`intent(out)` at exit only), COMMON variables, function results
   - Module variables in use (`USE`/`ONLY`/renames resolved), host variables referenced by internal procedures
@@ -195,11 +206,22 @@ fix_flags = []                       # flags to try (default: per compiler)
 - Both the first bit difference and the first point beyond tolerance are shown
 - If instrumentation makes the drift vanish (a heisenbug from changed optimization), zure retries with the culprit files left uninstrumented and shows the drift at the calls into them
 - Loop search: when the drift arises inside a subroutine, a record is added after each top-level `DO` loop of it (block and labeled `DO`, shared terminators, after `!$omp end parallel do`), with the subroutine's variables and the locals assigned in its loops, plus one at entry. Only the culprit call is recorded in full; the loop reported is the first after which a differing value has changed, so unused inputs and uninitialized work arrays are not reported. Records sit outside loops, so loop vectorization is kept
-- Fix verification: the culprit files (or the culprit subroutine's file) are rebuilt with the target flags plus each candidate flag, the rest unchanged, and the program is run and judged. If no single flag works, all together are tried and reduced to the smallest working set by ddmin. With `project.build`, flags are added to the whole build. Candidates: gfortran `-ffp-contract=off`, `-fno-tree-vectorize` (and `-fno-associative-math`, `-fno-reciprocal-math`, `-fno-fast-math` with fast-math); flang `-ffp-contract=off`; ifx/ifort `-fp-model=precise`, `-no-fma`, `-no-vec`; nvfortran `-Mnofma`, `-Kieee`, `-Mnovect`
+- Fix verification: the culprit files (or the culprit subroutine's file) are rebuilt with the target flags plus each candidate flag, the rest unchanged, and the program is run and judged. If no single flag works, all together are tried and reduced to the smallest working set by ddmin. With `project.build`, flags are added to the whole build. Candidates: gfortran `-ffp-contract=off`, `-fno-tree-vectorize` (and `-fno-associative-math`, `-fno-reciprocal-math`, `-fno-fast-math` with fast-math); flang `-ffp-contract=off`; ifx/ifort `-fp-model=precise`, `-no-fma`, `-no-vec`; nvfortran `-Mnofma`, `-Kieee`, `-Mnovect`; LFortran `--no-fast-math` (with `--fast`)
 
 The instrumented source can be inspected with `zure instrument <file>`. Work files and the compile cache live in `.zure/`.
 
-`cargo test` includes end-to-end tests that instrument, build and run `tests/corpus` and run `locate` on the examples (`ZURE_TEST_FC` selects the compiler; skipped if none is found).
+`cargo test` includes end-to-end tests that instrument, build and run `tests/corpus` and run `locate` on the examples (`ZURE_TEST_FC` selects the compiler, `ZURE_TEST_LFORTRAN` the LFortran command; skipped if none is found).
+
+## Supported Fortran
+
+zure does not depend on which intrinsic procedures or IEEE modules a program uses: anything the compiler accepts can be built and compared. What matters is what the instrumenter parses and what it records.
+
+- Source: fixed form (`.f`, `.for`, `.ftn`, `.f77`, `.fpp`; 72 columns, wider with `-ffixed-line-length-*`, `-extend-source`, `-Mextend`) and free form; `INCLUDE`, `#include` and `#ifdef` (through the compiler's preprocessor); continuation lines, `;`-separated statements
+- Units instrumented: external `SUBROUTINE` / `FUNCTION`, `ENTRY`, module procedures, internal procedures, type-bound procedures, separate module procedures declared `MODULE SUBROUTINE` / `MODULE FUNCTION` in submodules; `RECURSIVE` included, `PURE` / `ELEMENTAL` excluded. Main programs and `BLOCK DATA` are not instrumented
+- Constructs handled: `COMMON`, `IMPLICIT` typing, modules (`USE`, `ONLY`, renames, `PRIVATE`), submodules, `BLOCK`, `ASSOCIATE`, `SELECT TYPE` / `SELECT RANK` / `SELECT CASE`, multiple `RETURN`s, `DO CONCURRENT`, OpenMP directives
+- Types recorded: `REAL` and `COMPLEX` of any kind, `INTEGER` (1, 2, 4, 8 bytes), `LOGICAL`, derived types expanded into these components; scalars and arrays (explicit-shape, assumed-shape, allocatable, pointer, assumed-size). `CHARACTER`, procedure pointers and `CLASS(*)` are not recorded
+- The inserted runtime uses F2003/F2008 features: `GET_ENVIRONMENT_VARIABLE`, `STORAGE_SIZE`, `TRANSFER`, stream I/O and `NEWUNIT=` (a free unit number from 987654 with LFortran)
+- Compilers: gfortran, flang, ifx/ifort, nvfortran and LFortran are known (preprocessing and fix flags); any other command works with `[compilers.*]` settings. LFortran needs `--fixed-form` for fixed form and usually `--implicit-interface --implicit-typing` for FORTRAN 77 code; `locate` / `record` with LFortran work on Linux and macOS (on Windows it writes stream files in text mode)
 
 ## Limitations
 

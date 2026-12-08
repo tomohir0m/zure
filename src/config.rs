@@ -319,7 +319,9 @@ impl Config {
             return p;
         }
         let cmd = self.compiler_cmd(name).to_ascii_lowercase();
-        let v: &[&str] = if cmd.contains("gfortran") {
+        let v: &[&str] = if cmd.contains("lfortran") {
+            &["-E", "--cpp"]
+        } else if cmd.contains("gfortran") {
             &["-E", "-cpp"]
         } else if cmd.contains("ifx") || cmd.contains("ifort") {
             &["-E", "-fpp"]
