@@ -509,7 +509,10 @@ mod snapshot {
         if let Ok(p) = std::env::var("ZURE_SNAP_LOG") {
             app.log(std::fs::read_to_string(p).unwrap());
         }
-        let sel = app.rows.iter().position(|r| app.locates.contains_key(&r.label)).unwrap_or(0);
+        let zure = |r: &BRow| r.result.as_ref().is_some_and(|b| b.verdict == Verdict::Zure);
+        let sel = (app.rows.iter().position(|r| zure(r) && app.locates.contains_key(&r.label)))
+            .or_else(|| app.rows.iter().position(|r| app.locates.contains_key(&r.label)))
+            .unwrap_or(0);
         app.state.select(Some(sel));
         let (w, h) = (118u16, 40u16);
         let mut term = ratatui::Terminal::new(TestBackend::new(w, h)).unwrap();
