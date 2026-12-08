@@ -430,9 +430,7 @@ fn traced_exe(
             let r = fortran::instrument(&src, fortran::form_of(p, cx.width), &rel(cfg, p), dirp, &cx.incs, globals, &filt, &opts)?;
             units.extend(r.units);
             hash = fnv(fnv(hash, rel(cfg, p).as_bytes()), r.text.as_bytes());
-            if let Some(u) = probe {
-                probes += r.text.matches(&format!("ZZRTB('{u}@")).count();
-            }
+            probes += r.probes;
             text = Some(Arc::new(r.text));
         }
         srcs.push(Src { path: p.clone(), text, flags: strip_std(&file_flags[i]) });
@@ -475,15 +473,15 @@ fn trace_pair(cx: &Cx, base: (&Path, &Build), tgt: (&Path, &Build), dir: &Path, 
         sink(Ev::Log("  digest pass".into()));
         let (_, bt) = trace_run(cfg, base.0, &dir.join("base1"), &base.1.env, NEVER, 0, lc.trace_limit as i64)?;
         let (tdata1, tt) = trace_run(cfg, tgt.0, &dir.join("target1"), &tgt.1.env, NEVER, 0, lc.trace_limit as i64)?;
-        let (k, div, recs) = trace::digest_scan(&bt, &tt, lc.rank)?;
-        match k {
+        let sc = trace::digest_scan(&bt, &tt, lc.rank)?;
+        match sc.first {
             Some(k) => {
                 sink(Ev::Log(format!("  first digest mismatch at record {k}; full pass")));
                 // headers only before k
                 (k, lc.window, -1)
             }
             None => {
-                let res = TraceResult { records: recs, divergence: div, ..Default::default() };
+                let res = TraceResult { records: sc.records, divergence: sc.divergence, truncated: sc.truncated, ..Default::default() };
                 return Ok((res, tdata1));
             }
         }
@@ -500,8 +498,23 @@ fn trace_pair(cx: &Cx, base: (&Path, &Build), tgt: (&Path, &Build), dir: &Path, 
 }
 
 /// Flags that commonly restore reproducibility, per compiler family.
-fn fix_candidates(cmd: &str, tflags: &[String]) -> Vec<String> {
-    let name = Path::new(cmd).file_stem().and_then(|s| s.to_str()).unwrap_or(cmd).to_ascii_lowercase();
+fn fix_candidates(cmd: &str, version: &str, tflags: &[String]) -> Vec<String> {
+    let stem = Path::new(cmd).file_stem().and_then(|s| s.to_str()).unwrap_or(cmd).to_ascii_lowercase();
+    // wrappers (mpif90, ftn, h5fc): family from the version text
+    let v = version.lines().next().unwrap_or("").to_ascii_lowercase();
+    let name = if ["gfortran", "gcc", "flang", "ifx", "ifort", "nvfortran", "pgf"].iter().any(|k| stem.contains(k)) {
+        stem
+    } else if v.contains("gnu fortran") {
+        "gfortran".into()
+    } else if v.contains("flang") {
+        "flang".into()
+    } else if v.contains("ifx") || v.contains("ifort") || v.contains("intel") {
+        "ifx".into()
+    } else if v.contains("nvfortran") || v.contains("pgf") || v.contains("nvidia") {
+        "nvfortran".into()
+    } else {
+        stem
+    };
     let fast = tflags.iter().any(|f| f.contains("fast-math") || f == "-Ofast");
     let v: Vec<&str> = if name.contains("gfortran") || name.starts_with("gcc") {
         let mut v = vec!["-ffp-contract=off", "-fno-tree-vectorize"];
@@ -523,6 +536,47 @@ fn fix_candidates(cmd: &str, tflags: &[String]) -> Vec<String> {
         vec![]
     };
     v.into_iter().filter(|c| !tflags.iter().any(|f| f == c)).map(String::from).collect()
+}
+
+/// Stage 3: probe builds of the culprit unit, full traces of the culprit call, first loop
+/// checkpoint where a differing value is produced. Inner Err: note for the report.
+#[allow(clippy::too_many_arguments)]
+fn loop_stage(
+    cx: &Cx,
+    (bb, tb): (&Build, &Build),
+    instr: &[bool],
+    (culprit, mixed, link_target): (&[bool], bool, bool),
+    d: &Path,
+    h: &Hit,
+    significant: bool,
+    sink: &Sink,
+) -> Result<std::result::Result<(Hit, RunData), String>> {
+    let cfg = cx.cfg;
+    let lc = &cfg.locate;
+    let n = cx.files.len();
+    let bflags: Vec<Vec<String>> = vec![bb.flags.clone(); n];
+    let base = traced_exe(cx, bb, instr, &bflags, &bb.flags, &d.join("bexe"), Some(&h.unit))?;
+    if base.probes == 0 {
+        return Ok(Err(format!("{} has no top-level loops to probe (outside BLOCK/ASSOCIATE/parallel regions)", h.unit)));
+    }
+    let (tflags, lf): (Vec<Vec<String>>, &[String]) = if mixed {
+        let f = (0..n).map(|i| if culprit[i] { tb.flags.clone() } else { bb.flags.clone() }).collect();
+        (f, if link_target { &tb.flags } else { &bb.flags })
+    } else {
+        (vec![tb.flags.clone(); n], &tb.flags)
+    };
+    let tgt = traced_exe(cx, tb, instr, &tflags, lf, &d.join("texe"), Some(&h.unit))?;
+    let units: HashMap<String, UnitInfo> = base.units.iter().map(|u| (u.name.clone(), u.clone())).collect();
+    // event headers only: record number of the call
+    let (_, hdr) = trace_run(cfg, &base.exe, &d.join("base1"), &bb.env, NEVER, 0, -1)?;
+    let Some(k) = trace::find_call(&hdr, lc.rank, &h.unit, h.call)? else {
+        return Ok(Err(format!("call #{} of {} not found in the probe build", h.call, h.unit)));
+    };
+    sink(Ev::Log(format!("  call #{} of {} at record {k}", h.call, h.unit)));
+    let (_, bt) = trace_run(cfg, &base.exe, &d.join("base2"), &bb.env, k, lc.window, -1)?;
+    let (tdata, tt) = trace_run(cfg, &tgt.exe, &d.join("target2"), &tb.env, k, lc.window, -1)?;
+    let tol = Tol::from_cfg(&cfg.compare);
+    Ok(trace::loop_delta(&bt, &tt, lc.rank, &h.unit, h.call, &units, lc.ulp_tol, &tol, significant)?.map(|x| (x, tdata)))
 }
 
 pub fn locate(cfg: &Config, target: &str, sink: &Sink) -> Result<LocateReport> {
@@ -652,36 +706,31 @@ pub fn locate(cfg: &Config, target: &str, sink: &Sink) -> Result<LocateReport> {
     log("stage 2: subroutine trace".into());
     let culprit: Vec<bool> = cx.files.iter().map(|s| rep.files.contains(&rel(cfg, s))).collect();
     let mixed = same && !cx.external() && !rep.files.is_empty();
-    // None: loop probes requested but the unit has none
-    let run_stage = |instr: &[bool], tag: &str, probe: Option<&str>| -> Result<Option<(TraceResult, RunData, usize)>> {
+    let run_stage = |instr: &[bool], tag: &str| -> Result<(TraceResult, RunData, usize)> {
         let d = ldir.join(tag);
         let bflags: Vec<Vec<String>> = vec![bb.flags.clone(); n];
-        let base = traced_exe(&cx, bb, instr, &bflags, &bb.flags, &d.join("bexe"), probe)?;
-        if probe.is_some() && base.probes == 0 {
-            return Ok(None);
-        }
+        let base = traced_exe(&cx, bb, instr, &bflags, &bb.flags, &d.join("bexe"), None)?;
         let (tflags, lf) = if mixed {
             let f = (0..n).map(|i| if culprit[i] { tb.flags.clone() } else { bb.flags.clone() }).collect();
             (f, if link_target { &tb.flags } else { &bb.flags })
         } else {
             (vec![tb.flags.clone(); n], &tb.flags)
         };
-        let tgt = traced_exe(&cx, tb, instr, &tflags, lf, &d.join("texe"), probe)?;
+        let tgt = traced_exe(&cx, tb, instr, &tflags, lf, &d.join("texe"), None)?;
         let units: HashMap<String, UnitInfo> = base.units.iter().map(|u| (u.name.clone(), u.clone())).collect();
         let nu = units.len();
         let (tr, tdata) = trace_pair(&cx, (&base.exe, bb), (&tgt.exe, tb), &d, &units, sink)?;
-        Ok(Some((tr, tdata, nu)))
+        Ok((tr, tdata, nu))
     };
-    let some = |r: Result<Option<(TraceResult, RunData, usize)>>| r.and_then(|x| x.ok_or_else(|| anyhow!("no trace")));
     let instr: Vec<bool> = (0..n).map(|i| rep.files.is_empty() || culprit[i]).collect();
-    let (mut tr, tdata, nu) = some(run_stage(&instr, "trace", None))?;
+    let (mut tr, tdata, nu) = run_stage(&instr, "trace")?;
     log(format!("instrumented {nu} units"));
     let mut boundary = false;
     if verdict == Verdict::Zure && !is_zure(&tdata) {
         let others: Vec<bool> = culprit.iter().map(|c| !c).collect();
         if mixed && others.iter().any(|&x| x) {
             log("zure vanished under instrumentation; retrying with culprit files untouched".into());
-            let (tr2, tdata2, _) = some(run_stage(&others, "trace_boundary", None))?;
+            let (tr2, tdata2, _) = run_stage(&others, "trace_boundary")?;
             if is_zure(&tdata2) {
                 tr = tr2;
                 boundary = true;
@@ -710,23 +759,18 @@ pub fn locate(cfg: &Config, target: &str, sink: &Sink) -> Result<LocateReport> {
     };
     if let (Some(h), true, false) = (&target_hit, cfg.locate.loops, boundary) {
         log(format!("stage 3: loops in {}", h.unit));
-        match run_stage(&instr, "loops", Some(&h.unit)) {
-            Ok(None) => rep.loop_note = Some(format!("{} has no top-level loops to probe (outside BLOCK/ASSOCIATE/parallel regions)", h.unit)),
-            Ok(Some((t3, d3, _))) => {
-                let h3 = if pick_first { t3.first_diff } else { t3.first_significant };
+        match loop_stage(&cx, (bb, tb), &instr, (&culprit, mixed, link_target), &ldir.join("loops"), h, !pick_first, sink) {
+            Ok(Err(note)) => rep.loop_note = Some(note),
+            Ok(Ok((x, d3))) => {
                 if verdict == Verdict::Zure && !is_zure(&d3) {
                     rep.loop_note = Some("loop probes changed optimization; zure did not reproduce".into());
+                } else if x.at == "exit" {
+                    rep.loop_note = Some(format!(
+                        "no top-level loop of {} changes a differing value: the difference arises outside them (or in loops inside BLOCK/ASSOCIATE/parallel regions)",
+                        h.unit
+                    ));
                 } else {
-                    match h3 {
-                        Some(x) if x.at.starts_with("after loop") => rep.loop_hit = Some(x),
-                        Some(x) if x.unit == h.unit && x.at == "exit" => {
-                            rep.loop_note = Some(format!(
-                                "no top-level loop of {} differs before its exit: the difference arises outside loops (or in loops inside BLOCK/ASSOCIATE/parallel regions)",
-                                h.unit
-                            ))
-                        }
-                        _ => rep.loop_note = Some("loop probes did not reproduce the stage 2 difference".into()),
-                    }
+                    rep.loop_hit = Some(x);
                 }
             }
             Err(e) => rep.loop_note = Some(format!("loop probes failed: {}", e.to_string().lines().next().unwrap_or(""))),
@@ -741,7 +785,10 @@ pub fn locate(cfg: &Config, target: &str, sink: &Sink) -> Result<LocateReport> {
         } else {
             target_hit.iter().chain(rep.trace.as_ref().and_then(|t| t.first_diff.clone()).iter()).map(|h| h.file.clone()).filter(|f| !f.is_empty()).take(1).collect()
         };
-        let cands = if cfg.locate.fix_flags.is_empty() { fix_candidates(&cfg.compiler_cmd(&tb.compiler), &tb.flags) } else { cfg.locate.fix_flags.clone() };
+        let cands = if cfg.locate.fix_flags.is_empty() { {
+            let c = cfg.compiler_cmd(&tb.compiler);
+            fix_candidates(&c, &build::compiler_version(&c), &tb.flags)
+        } } else { cfg.locate.fix_flags.clone() };
         if cands.is_empty() {
             rep.fix_note = Some("no fix flags known for this compiler (set locate.fix_flags)".into());
         } else if files.is_empty() && !cx.external() {
@@ -791,23 +838,26 @@ pub fn locate(cfg: &Config, target: &str, sink: &Sink) -> Result<LocateReport> {
             }
             if rep.fixes.is_empty() && cands.len() > 1 {
                 let ok = |v: &Verdict| *v != Verdict::Zure && *v != Verdict::Failed;
-                if let Ok(v) = try_fix(&cands) {
-                    log(format!("  all together -> {}", v.text()));
-                    if ok(&v) {
-                        // smallest combination that still works
-                        let mut best = (cands.clone(), v);
-                        ddmin((0..cands.len()).collect(), &mut |set| {
-                            let fl: Vec<String> = set.iter().map(|&i| cands[i].clone()).collect();
-                            let r = try_fix(&fl).map(|v| {
-                                log(format!("  {} -> {}", fl.join(" "), v.text()));
-                                if ok(&v) && fl.len() < best.0.len() {
-                                    best = (fl.clone(), v);
-                                }
-                                ok(&v)
-                            });
-                            Ok(r.unwrap_or(false))
-                        })?;
-                        rep.fixes.push(Fix { flags: best.0, files: if cx.external() { vec![] } else { files.clone() }, verdict: best.1 });
+                match try_fix(&cands) {
+                    Err(e) => log(format!("  all together -> failed: {}", e.to_string().lines().next().unwrap_or(""))),
+                    Ok(v) => {
+                        log(format!("  all together -> {}", v.text()));
+                        if ok(&v) {
+                            // smallest combination that still works
+                            let mut best = (cands.clone(), v);
+                            ddmin((0..cands.len()).collect(), &mut |set| {
+                                let fl: Vec<String> = set.iter().map(|&i| cands[i].clone()).collect();
+                                let r = try_fix(&fl).map(|v| {
+                                    log(format!("  {} -> {}", fl.join(" "), v.text()));
+                                    if ok(&v) && fl.len() < best.0.len() {
+                                        best = (fl.clone(), v);
+                                    }
+                                    ok(&v)
+                                });
+                                Ok(r.unwrap_or(false))
+                            })?;
+                            rep.fixes.push(Fix { flags: best.0, files: if cx.external() { vec![] } else { files.clone() }, verdict: best.1 });
+                        }
                     }
                 }
             }
@@ -862,7 +912,7 @@ pub fn record(cfg: &Config, build: &str, out: Option<&Path>, from: Option<u64>, 
         None => "running: digest trace".into(),
     }));
     trace_run(cfg, &t.exe, &dir, &b.env, f, lim, dlim)?;
-    let host = std::env::var("HOSTNAME").or_else(|_| std::env::var("COMPUTERNAME")).unwrap_or_default();
+    let host = hostname();
     let m = Manifest {
         zure: env!("CARGO_PKG_VERSION").into(),
         build: label,
@@ -876,6 +926,16 @@ pub fn record(cfg: &Config, build: &str, out: Option<&Path>, from: Option<u64>, 
     };
     std::fs::write(dir.join("manifest.json"), serde_json::to_string_pretty(&m)?)?;
     Ok(dir)
+}
+
+fn hostname() -> String {
+    let v = std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .ok()
+        .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
+        .or_else(|| std::process::Command::new("hostname").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()))
+        .unwrap_or_default();
+    v.trim().to_string()
 }
 
 fn manifest(dir: &Path) -> Result<Manifest> {
@@ -920,8 +980,8 @@ pub fn diff_records(cfg: &Config, a: &Path, b: &Path) -> Result<(String, bool)> 
     let rank = cfg.locate.rank;
     match ma.from {
         None => {
-            let (k, div, recs) = trace::digest_scan(&ta, &tb, rank)?;
-            match k {
+            let sc = trace::digest_scan(&ta, &tb, rank)?;
+            match sc.first {
                 Some(k) => {
                     if let Some(at) = trace::describe(&ta, &tb, rank, k)? {
                         let file = ma.units.iter().find(|u| u.name == at.unit).map(|u| format!("{}, ", u.file)).unwrap_or_default();
@@ -936,11 +996,14 @@ pub fn diff_records(cfg: &Config, a: &Path, b: &Path) -> Result<(String, bool)> 
                     );
                 }
                 None => {
-                    let _ = writeln!(s, "traces identical ({recs} records)");
+                    let _ = writeln!(s, "traces identical ({} records)", sc.records);
                 }
             }
-            if let Some(d) = div {
+            if let Some(d) = sc.divergence {
                 let _ = writeln!(s, "control flow: {d}");
+            }
+            if sc.truncated {
+                let _ = writeln!(s, "(trace truncated at locate.trace_limit)");
             }
         }
         Some(_) => {
@@ -955,6 +1018,15 @@ pub fn diff_records(cfg: &Config, a: &Path, b: &Path) -> Result<(String, bool)> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fix_family_from_version() {
+        let f = |c: &str, v: &str| fix_candidates(c, v, &[]);
+        assert_eq!(f("mpif90", "GNU Fortran (GCC) 13.2.0")[0], "-ffp-contract=off");
+        assert_eq!(f("/opt/bin/ftn", "ifx (IFX) 2024.1.0")[0], "-fp-model=precise");
+        assert_eq!(f("gfortran-13", "")[0], "-ffp-contract=off");
+        assert!(f("mpif90", "").is_empty());
+    }
 
     #[test]
     fn ddmin_single_and_pair() {

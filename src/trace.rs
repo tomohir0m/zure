@@ -276,12 +276,20 @@ pub fn describe(base: &Path, tgt: &Path, rank: usize, k: u64) -> Result<Option<D
     Ok(None)
 }
 
+pub struct Scan {
+    pub first: Option<u64>,
+    pub divergence: Option<String>,
+    pub records: u64,
+    /// trace stopped at its limit
+    pub truncated: bool,
+}
+
 /// Pass 1: first record whose digests differ.
 ///
 /// A difference at a call's entry is held back: if the matching exit (and everything
 /// in between) agrees, the differing input was never used (output-only argument,
 /// uninitialized work array) and the scan goes on.
-pub fn digest_scan(base: &Path, tgt: &Path, rank: usize) -> Result<(Option<u64>, Option<String>, u64)> {
+pub fn digest_scan(base: &Path, tgt: &Path, rank: usize) -> Result<Scan> {
     let mut ra = Reader::open(&find_trace(base, rank))?;
     let mut rb = Reader::open(&find_trace(tgt, rank))?;
     let mut rec = 0u64;
@@ -291,15 +299,18 @@ pub fn digest_scan(base: &Path, tgt: &Path, rank: usize) -> Result<(Option<u64>,
     loop {
         let (a, b) = match (ra.next()?, rb.next()?) {
             (Some(a), Some(b)) => (a, b),
-            (None, None) => return Ok((pend.first().map(|p| p.1), None, rec)),
+            (None, None) => {
+                return Ok(Scan { first: pend.first().map(|p| p.1), divergence: None, records: rec, truncated: ra.limited || rb.limited })
+            }
             _ => {
-                let d = (!(ra.limited || rb.limited)).then(|| format!("trace length differs after {rec} records"));
-                return Ok((pend.first().map(|p| p.1), d, rec));
+                let lim = ra.limited || rb.limited;
+                let d = (!lim).then(|| format!("trace length differs after {rec} records"));
+                return Ok(Scan { first: pend.first().map(|p| p.1), divergence: d, records: rec, truncated: lim });
             }
         };
         rec += 1;
         if let Some(d) = same_shape(&a, &b) {
-            return Ok((Some(pend.first().map_or(rec, |p| p.1)), Some(format!("record {rec}: {d}")), rec));
+            return Ok(Scan { first: Some(pend.first().map_or(rec, |p| p.1)), divergence: Some(format!("record {rec}: {d}")), records: rec, truncated: false });
         }
         let differ = a.vars.iter().zip(&b.vars).any(|(x, y)| match (&x.data, &y.data) {
             (Data::Digest(p), Data::Digest(q)) => p != q,
@@ -313,16 +324,160 @@ pub fn digest_scan(base: &Path, tgt: &Path, rank: usize) -> Result<(Option<u64>,
             depth += 1;
         } else if a.tag == 'L' {
             if differ {
-                return Ok((Some(pend.first().map_or(rec, |p| p.1)), None, rec));
+                return Ok(Scan { first: Some(pend.first().map_or(rec, |p| p.1)), divergence: None, records: rec, truncated: false });
             }
         } else {
             depth = depth.saturating_sub(1);
             if differ {
-                return Ok((Some(pend.first().map_or(rec, |p| p.1)), None, rec));
+                return Ok(Scan { first: Some(pend.first().map_or(rec, |p| p.1)), divergence: None, records: rec, truncated: false });
             }
             if pend.last().is_some_and(|p| p.0 == depth) {
                 pend.pop();
             }
+        }
+    }
+}
+
+/// Record number of call `call` of `unit` (its entry event).
+pub fn find_call(path: &Path, rank: usize, unit: &str, call: u64) -> Result<Option<u64>> {
+    let mut r = Reader::open(&find_trace(path, rank))?;
+    let (mut rec, mut c) = (0u64, 0u64);
+    while let Some(e) = r.next()? {
+        rec += 1;
+        if e.tag == 'E' && e.name == unit {
+            c += 1;
+            if c == call {
+                return Ok(Some(rec));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Loop checkpoints of one call of `unit` (full traces from its entry record on): the first
+/// checkpoint (loop probe or exit) where a value differs between the builds and changed since
+/// the previous checkpoint in either one. Values that differ but are not touched (unused input,
+/// uninitialized work space) are skipped. Err(note) if no such checkpoint is found.
+#[allow(clippy::too_many_arguments)]
+pub fn loop_delta(
+    base: &Path,
+    tgt: &Path,
+    rank: usize,
+    unit: &str,
+    call: u64,
+    units: &HashMap<String, UnitInfo>,
+    ulp_tol: u64,
+    tol: &Tol,
+    significant: bool,
+) -> Result<std::result::Result<Hit, String>> {
+    let mut ra = Reader::open(&find_trace(base, rank))?;
+    let mut rb = Reader::open(&find_trace(tgt, rank))?;
+    let mut rec = 0u64;
+    let mut calls: HashMap<String, u64> = HashMap::new();
+    let mut stack: Vec<(String, u64)> = Vec::new();
+    // depth inside the call (0: not yet entered)
+    let mut depth = 0usize;
+    let mut prev: HashMap<String, (Vec<f64>, Vec<f64>)> = HashMap::new();
+    loop {
+        let (a, b) = match (ra.next()?, rb.next()?) {
+            (Some(a), Some(b)) => (a, b),
+            _ => {
+                let lim = ra.limited || rb.limited;
+                return Ok(Err(if lim { "trace window ended inside the call (raise locate.window)" } else { "call not found in trace" }.into()));
+            }
+        };
+        rec += 1;
+        if let Some(d) = same_shape(&a, &b) {
+            return Ok(Err(format!("record {rec}: {d}")));
+        }
+        let c = if a.tag == 'E' {
+            let c = calls.entry(a.name.clone()).or_insert(0);
+            *c += 1;
+            *c
+        } else {
+            stack.last().map_or(0, |s| s.1)
+        };
+        if a.tag == 'E' {
+            stack.push((a.name.clone(), c));
+            if depth > 0 {
+                depth += 1;
+            } else if a.name == unit && c == call {
+                depth = 1;
+            }
+            continue;
+        }
+        let own = depth == 1 && (a.tag == 'X' || split_probe(&a.name).0 == unit);
+        if a.tag == 'X' && depth != 1 {
+            stack.pop();
+            depth = depth.saturating_sub(1);
+            continue;
+        }
+        if !own {
+            continue;
+        }
+        if a.mode != 2 || b.mode != 2 {
+            return Ok(Err("probe values not recorded in full".into()));
+        }
+        let mut hit: Option<(usize, usize, usize, Vec<f64>, Vec<f64>)> = None;
+        for (vi, (x, y)) in a.vars.iter().zip(&b.vars).enumerate() {
+            let (Some(va), Some(vb)) = (values(x), values(y)) else { continue };
+            if va.len() != vb.len() {
+                continue;
+            }
+            let scale = va.iter().filter(|v| v.is_finite()).fold(0.0f64, |m, v| m.max(v.abs()));
+            let tiny = if tol.f32 { f32::MIN_POSITIVE as f64 } else { f64::MIN_POSITIVE };
+            let p = prev.get(&x.label).filter(|p| p.0.len() == va.len());
+            let (mut first, mut nd) = (None, 0);
+            for i in 0..va.len() {
+                let e = err(va[i], vb[i], tol.f32);
+                let bad = if significant {
+                    !(passes(&e, tol) || (tol.auto_abs && (e.abs <= tol.rel * scale || (va[i].abs() < tiny && vb[i].abs() < tiny))))
+                } else {
+                    e.ulp > ulp_tol
+                };
+                let changed = p.is_some_and(|p| p.0[i].to_bits() != va[i].to_bits() || p.1[i].to_bits() != vb[i].to_bits());
+                if bad && changed {
+                    nd += 1;
+                    first.get_or_insert(i);
+                }
+            }
+            if hit.is_none() {
+                if let Some(i) = first {
+                    hit = Some((vi, i, nd, va.clone(), vb.clone()));
+                }
+            }
+            prev.insert(x.label.clone(), (va, vb));
+        }
+        if let Some((vi, i, nd, va, vb)) = hit {
+            let x = &a.vars[vi];
+            let line = split_probe(&a.name).1;
+            let e = err(va[i], vb[i], tol.f32);
+            let info = units.get(unit);
+            let (at, where_) = if a.tag == 'X' {
+                ("exit".to_string(), format!("inside {unit}, outside its top-level loops"))
+            } else {
+                (format!("after loop at line {line}"), format!("inside {unit}, in the loop starting at line {line}"))
+            };
+            return Ok(Ok(Hit {
+                record: rec,
+                unit: unit.to_string(),
+                file: info.map(|u| u.file.clone()).unwrap_or_default(),
+                call,
+                at,
+                var: var_desc(&x.label),
+                index: index_str(i, va.len(), x.code == 3, info.and_then(|u| u.dims.get(&x.label))),
+                base: va[i],
+                target: vb[i],
+                rel: e.rel,
+                ulp: e.ulp,
+                n_diff: nd,
+                culprit: unit.to_string(),
+                where_,
+                stack: stack.iter().map(|s| format!("{}#{}", s.0, s.1)).collect(),
+            }));
+        }
+        if a.tag == 'X' {
+            return Ok(Err("no difference at the loop checkpoints".into()));
         }
     }
 }
@@ -549,7 +704,8 @@ mod tests {
         };
         mk("a", 2.0, 1);
         mk("b", 2.5, 1);
-        let (k, d, _) = digest_scan(&dir.join("a"), &dir.join("b"), 0).unwrap();
+        let sc = digest_scan(&dir.join("a"), &dir.join("b"), 0).unwrap();
+        let (k, d) = (sc.first, sc.divergence);
         assert_eq!((k, d), (Some(3), None));
         mk("a", 2.0, 2);
         mk("b", 2.5, 2);
@@ -581,7 +737,7 @@ mod tests {
         let pb = dir.join("b");
         mk("a", 7.0, 5.0, 2.0, 1);
         mk("b", -3.0, 5.0, 2.5, 1);
-        assert_eq!(digest_scan(&pa, &pb, 0).unwrap().0, Some(5));
+        assert_eq!(digest_scan(&pa, &pb, 0).unwrap().first, Some(5));
         mk("a", 7.0, 5.0, 2.0, 2);
         mk("b", -3.0, 5.0, 2.5, 2);
         let h = compare(&pa, &pb, 0, &HashMap::new(), 0, &tol).unwrap().first_significant.unwrap();
@@ -589,7 +745,7 @@ mod tests {
         // exit differs too: the entry difference is reported
         mk("a", 7.0, 5.0, 2.0, 1);
         mk("b", -3.0, 6.0, 2.0, 1);
-        assert_eq!(digest_scan(&pa, &pb, 0).unwrap().0, Some(2));
+        assert_eq!(digest_scan(&pa, &pb, 0).unwrap().first, Some(2));
         mk("a", 7.0, 5.0, 2.0, 2);
         mk("b", -3.0, 6.0, 2.0, 2);
         let h = compare(&pa, &pb, 0, &HashMap::new(), 0, &tol).unwrap().first_significant.unwrap();
@@ -614,10 +770,47 @@ mod tests {
         let r = compare(&a, &b, 0, &HashMap::new(), 0, &tol).unwrap();
         let h = r.first_diff.unwrap();
         assert_eq!((h.unit.as_str(), h.at.as_str(), h.call, h.var.as_str()), ("CALC", "after loop at line 12", 1, "local T"));
-        let (k, _, _) = digest_scan(&a, &b, 0).unwrap();
+        let k = digest_scan(&a, &b, 0).unwrap().first;
         assert_eq!(k, Some(2));
         let d = describe(&a, &b, 0, 2).unwrap().unwrap();
         assert_eq!((d.unit.as_str(), d.at.as_str(), d.call), ("CALC", "after loop at line 12", 1));
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    #[test]
+    fn loop_delta_skips_untouched() {
+        let dir = std::env::temp_dir().join(format!("zure_tr4_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // ~W(2) is garbage that differs but is never written; ~S is produced in loop 9;
+        // a callee in between and a second call are ignored
+        let mk = |p: &str, g: f64, s9: f64| {
+            let mut b = Vec::new();
+            let v = |w: &[f64], s: f64| -> Vec<(String, Vec<f64>)> { vec![("X".into(), vec![1.0]), ("~W".into(), w.to_vec()), ("~S".into(), vec![s])] };
+            let put = |b: &mut Vec<u8>, tag: u8, name: &str, vars: &[(String, Vec<f64>)]| {
+                let r: Vec<(&str, i32, &[f64])> = vars.iter().map(|(l, x)| (l.as_str(), 1, x.as_slice())).collect();
+                ev(b, 2, tag, name, &r);
+            };
+            put(&mut b, b'E', "U", &[("X".into(), vec![1.0])]);
+            put(&mut b, b'L', "U@0", &v(&[0.0, g], 0.0));
+            put(&mut b, b'E', "V", &[]);
+            put(&mut b, b'X', "V", &[("Y".into(), vec![g])]);
+            put(&mut b, b'L', "U@4", &v(&[1.0, g], 0.0));
+            put(&mut b, b'L', "U@9", &v(&[1.0, g], s9));
+            put(&mut b, b'X', "U", &[("X".into(), vec![s9])]);
+            std::fs::write(dir.join(p), b).unwrap();
+        };
+        let tol = Tol { abs: 0.0, rel: 1e-10, ulp: 0, f32: false, auto_abs: false };
+        let (pa, pb) = (dir.join("a"), dir.join("b"));
+        mk("a", 7.0, 2.0);
+        mk("b", -3.0, 2.5);
+        let h = loop_delta(&pa, &pb, 0, "U", 1, &HashMap::new(), 0, &tol, false).unwrap().unwrap();
+        assert_eq!((h.at.as_str(), h.var.as_str()), ("after loop at line 9", "local S"));
+        assert_eq!(find_call(&pa, 0, "V", 1).unwrap(), Some(3));
+        // nothing produced in loops: the exit is reported
+        mk("a", 7.0, 2.0);
+        mk("b", -3.0, 2.0);
+        let r = loop_delta(&pa, &pb, 0, "U", 1, &HashMap::new(), 0, &tol, false).unwrap();
+        assert!(r.is_err(), "{r:?}");
+    }
+
 }

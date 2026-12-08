@@ -1873,13 +1873,22 @@ fn do_label(ns: &str) -> Option<String> {
     let lhs = body.split('=').next().unwrap_or("");
     let is_loop = body.starts_with("WHILE(")
         || (has_top_eq(body) && split_top(body, b',').len() >= 2 && !lhs.is_empty() && lhs.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'));
-    is_loop.then(|| r[..d].to_string())
+    is_loop.then(|| norm_label(&r[..d]))
+}
+
+fn norm_label(l: &str) -> String {
+    let t = l.trim_start_matches('0');
+    if t.is_empty() && !l.is_empty() { "0".into() } else { t.into() }
 }
 
 /// Top-level loops (DO statement, terminating statement) between statements `from` and `to`,
 /// outside BLOCK/ASSOCIATE/SELECT constructs and OpenMP parallel regions. None with OpenACC.
 fn loop_spans(lines: &[String], stmts: &[Stmt], from: usize, to: usize) -> Vec<(usize, usize)> {
-    let lo = stmts.get(from).map_or(0, |s| s.first);
+    // directives before the first statement (`!$omp parallel` right after the declarations)
+    let lo = match from {
+        0 => 0,
+        f => stmts.get(f - 1).map_or(0, |s| s.last + 1),
+    };
     let hi = stmts.get(to).map_or(lines.len(), |s| s.first);
     if lines[lo..hi].iter().any(|l| is_directive(l) && l.trim_start()[2..].to_ascii_lowercase().starts_with("acc")) {
         return vec![];
@@ -1924,8 +1933,8 @@ fn loop_spans(lines: &[String], stmts: &[Stmt], from: usize, to: usize) -> Vec<(
                 closed = open.pop();
             }
         }
-        if let Some(l) = &st.label {
-            while open.last().is_some_and(|o| &o.1 == l) {
+        if let Some(l) = st.label.as_deref().map(norm_label) {
+            while open.last().is_some_and(|o| o.1 == l) {
                 closed = open.pop();
             }
         }
@@ -1969,6 +1978,8 @@ fn assigned(u: &Unit, stmts: &[Stmt], a: usize, b: usize) -> Vec<String> {
 pub struct Instrumented {
     pub text: String,
     pub units: Vec<UnitInfo>,
+    /// loop probes inserted (`Opts::probe`)
+    pub probes: usize,
 }
 
 /// Instrument all non-pure subroutines/functions whose name passes `filter`.
@@ -2011,6 +2022,7 @@ pub fn instrument(
     let mut after: BTreeMap<usize, Vec<String>> = BTreeMap::new();
     let mut replace: BTreeMap<usize, (usize, Vec<String>)> = BTreeMap::new();
     let mut infos = Vec::new();
+    let mut nprobes = 0;
 
     for u in &a.units {
         if !matches!(u.kind, Kind::Sub | Kind::Func) || u.pure_ || u.header.is_none() || !filter(&u.name) {
@@ -2031,29 +2043,73 @@ pub fn instrument(
         let (ev, xv) = traced(u, &u.args, &res, &all, globals, &ex, &unit_names);
         let exit_at = u.contains.unwrap_or(end);
         let entry_at = u.first_exec.unwrap_or(exit_at);
-        // loop probes: unit's traced variables plus locals assigned in the loop
-        let mut probes: Vec<(usize, usize, Vec<TVar>)> = Vec::new();
-        if opts.probe.as_deref() == Some(u.name.as_str()) {
-            for (a0, b0) in loop_spans(&lines, stmts, entry_at, exit_at) {
-                let mut pv: Vec<TVar> = xv.clone();
-                for n in assigned(u, stmts, a0, b0) {
-                    if pv.iter().any(|t| t.root == n) || u.args.contains(&n) || u.commons.iter().any(|c| c.1 == n) {
+        let multi = !u.entries.is_empty();
+        let entry_tv: Vec<(Vec<TVar>, Vec<TVar>)> =
+            u.entries.iter().map(|(_, ename, eargs)| traced(u, eargs, ename, &all, globals, &ex, &unit_names)).collect();
+        let exvs: Vec<Vec<TVar>> = entry_tv.iter().map(|x| x.1.clone()).collect();
+
+        // loop probes for the requested name (0: the unit, k: its k-th ENTRY): a checkpoint
+        // right after entry ("@0") and after each top-level loop, all with the same variables
+        let pidx = opts.probe.as_deref().and_then(|p| {
+            if p == u.name {
+                Some(0)
+            } else {
+                u.entries.iter().position(|e| e.1 == p).map(|k| k + 1)
+            }
+        });
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        let mut pv: Vec<TVar> = Vec::new();
+        if let Some(k) = pidx {
+            spans = loop_spans(&lines, stmts, entry_at, exit_at)
+                .into_iter()
+                .filter(|(_, b0)| {
+                    !replace.contains_key(&stmts[*b0].first) && !u.returns.iter().any(|r| r.0 == *b0) && !u.entries.iter().any(|e| e.0 == *b0)
+                })
+                .collect();
+            if !spans.is_empty() {
+                pv = if k == 0 { xv.clone() } else { exvs[k - 1].clone() };
+                let dummies: HashSet<&String> = u.args.iter().chain(u.entries.iter().flat_map(|e| e.2.iter())).collect();
+                // implicitly typed names count as locals only in a standalone F77-style unit
+                let implicit_ok = u.parent.is_none() && u.uses.is_empty();
+                let mut names: Vec<String> = Vec::new();
+                for (a0, b0) in &spans {
+                    for n in assigned(u, stmts, *a0, *b0) {
+                        if !names.contains(&n) {
+                            names.push(n);
+                        }
+                    }
+                }
+                for n in names {
+                    if pv.iter().any(|t| t.root == n) || dummies.contains(&n) || u.commons.iter().any(|c| c.1 == n) {
                         continue;
                     }
                     let d = u.decls.get(&n).cloned().unwrap_or_default();
-                    if d.param || d.external || d.pointer {
+                    if d.param || d.external || d.pointer || (d.ty.is_none() && d.dims.is_none() && !implicit_ok) {
                         continue;
                     }
                     let Some(ty) = d.ty.clone().or_else(|| u.ty_of(&n)) else { continue };
-                    let k = pv.len();
+                    let k0 = pv.len();
                     ex.expand(format!("~{n}"), n.clone(), &d, &ty, &[], None, 0, &mut pv);
-                    for t in &mut pv[k..] {
+                    for t in &mut pv[k0..] {
                         t.root = n.clone();
                     }
                 }
-                probes.push((a0, b0, pv));
             }
         }
+        let pname = opts.probe.clone().unwrap_or_default();
+        let probe_block = |line: usize| -> Vec<String> {
+            let mut v = Vec::new();
+            if multi {
+                v.extend(emit(form, None, &format!("IF(ZZRTEN.EQ.{})THEN", pidx.unwrap_or(0))));
+            }
+            v.extend(trace_block(form, &format!("{pname}@{line}"), 'L', &pv));
+            if multi {
+                v.extend(emit(form, None, "ENDIF"));
+            }
+            v
+        };
+        nprobes += spans.len();
+
         let mut params = globals.params.clone();
         params.extend(u.params.iter().map(|(k, v)| (k.clone(), *v)));
         let info = |name: &str, vars: &[&[TVar]]| {
@@ -2065,12 +2121,9 @@ pub fn instrument(
             }
             UnitInfo { name: name.to_string(), file: rel.to_string(), dims }
         };
-        let pvars: Vec<TVar> = probes.iter().flat_map(|p| p.2.iter().cloned()).collect();
-        infos.push(info(&u.name, &[&ev, &xv, &pvars]));
-        for (a0, b0, pv) in &probes {
-            if replace.contains_key(&stmts[*b0].first) || u.returns.iter().any(|r| r.0 == *b0) || u.entries.iter().any(|e| e.0 == *b0) {
-                continue;
-            }
+        let none: &[TVar] = &[];
+        infos.push(info(&u.name, &[&ev, &xv, if pidx == Some(0) { &pv } else { none }]));
+        for (a0, b0) in &spans {
             // after the loop and any closing directives (!$omp end parallel do)
             let mut p = stmts[*b0].last;
             let mut k = p + 1;
@@ -2085,11 +2138,9 @@ pub fn instrument(
                     break;
                 }
             }
-            let name = format!("{}@{}", u.name, stmts[*a0].first + 1);
-            after.entry(p).or_default().extend(trace_block(form, &name, 'L', pv));
+            after.entry(p).or_default().extend(probe_block(stmts[*a0].first + 1));
         }
 
-        let multi = !u.entries.is_empty();
         after.entry(stmts[anchor].last).or_default().extend(rt_decls(form, multi));
         // ZZRTEN is written only by the tracing thread: safe if locals are static (-fno-automatic, -save)
         let set_en = |k: usize| emit(form, None, &format!("IF(ZZRTLU.NE.0)ZZRTEN={k}"));
@@ -2097,19 +2148,23 @@ pub fn instrument(
         if multi {
             eb.extend(set_en(0));
         }
+        if pidx == Some(0) && !spans.is_empty() {
+            eb.extend(probe_block(0));
+        }
         before.entry(insert_pos(&lines, stmts, entry_at)).or_default().extend(eb);
 
-        let mut exvs = Vec::new();
-        for (k, (si, ename, eargs)) in u.entries.iter().enumerate() {
+        for (k, (si, ename, _)) in u.entries.iter().enumerate() {
             let st = &stmts[*si];
-            let (eev, exv) = traced(u, eargs, ename, &all, globals, &ex, &unit_names);
-            infos.push(info(ename, &[&eev, &exv]));
-            exvs.push(exv);
+            let (eev, exv) = &entry_tv[k];
+            infos.push(info(ename, &[eev, exv, if pidx == Some(k + 1) { &pv } else { none }]));
             let l = new_label();
             let mut out = emit(form, None, &format!("GOTO {l}"));
             out.extend(lines[st.first..=st.last].iter().cloned());
-            out.extend(trace_block(form, ename, 'E', &eev));
+            out.extend(trace_block(form, ename, 'E', eev));
             out.extend(set_en(k + 1));
+            if pidx == Some(k + 1) && !spans.is_empty() {
+                out.extend(probe_block(0));
+            }
             out.extend(emit(form, Some(&l), "CONTINUE"));
             replace.insert(st.first, (st.last, out));
         }
@@ -2200,7 +2255,7 @@ pub fn instrument(
     if opts.runtime {
         out.push_str(RUNTIME);
     }
-    Ok(Instrumented { text: out, units: infos })
+    Ok(Instrumented { text: out, units: infos, probes: nprobes })
 }
 
 /// Trace runtime. Valid as both fixed and free form, F77 names, no modules.
@@ -2488,6 +2543,58 @@ mod tests {
         assert!(t[..p4].ends_with("!$OMP END PARALLEL DO\n"), "{t}");
         assert!(!t.contains("'S@21'"), "{t}");
         assert!(!t.contains("DOUBLE'") && !t.contains("'S@10'"), "assignment to DOUBLE is not a loop");
+    }
+
+    #[test]
+    fn loop_probes_entry_and_scope() {
+        // start checkpoint, guard per entry point, labels with leading zeros
+        let src = "      SUBROUTINE S(N, A)
+      INTEGER N, I
+      DOUBLE PRECISION A(N), B, T
+      DO 010 I = 1, N
+         T = A(I)
+   10 A(I) = T
+      RETURN
+      ENTRY E2(B)
+      B = 1
+      END
+";
+        let t = probe(src, Form::Fixed(72), "S");
+        let p0 = t.find("CALL ZZRTB('S@0','L')").expect(&t);
+        let p4 = t.find("CALL ZZRTB('S@4','L')").expect(&t);
+        assert!(t[..p0].trim_end().ends_with("IF(ZZRTEN.EQ.0)THEN") && t[..p4].trim_end().ends_with("IF(ZZRTEN.EQ.0)THEN"), "{t}");
+        // same variables at every checkpoint; dummies of other entries not traced
+        assert!(t[p0..p4].contains("ZZRTV('~T'") && !t.contains("ZZRTV('~B'"), "{t}");
+        let t = probe(src, Form::Fixed(72), "E2");
+        let p0 = t.find("CALL ZZRTB('E2@0','L')").expect(&t);
+        assert!(t[..p0].trim_end().ends_with("IF(ZZRTEN.EQ.1)THEN"), "{t}");
+        let p4 = t.find("CALL ZZRTB('E2@4','L')").expect(&t);
+        assert!(!t[p4..t.find("CALL ZZRTB('S','X')").unwrap()].contains("ZZRTV('A'"), "{t}");
+
+        // parallel region opened before the first statement; module variables are not locals
+        let src = "module m
+  real(8) :: s
+contains
+subroutine p(n, a)
+  integer :: n, i
+  real(8) :: a(n), w
+  !$omp parallel
+  !$omp do
+  do i = 1, n
+    a(i) = 1
+  end do
+  !$omp end do
+  !$omp end parallel
+  do i = 1, n
+    w = a(i)
+    s = s + w
+  end do
+end subroutine
+end module
+";
+        let t = probe(src, Form::Free, "P");
+        assert!(!t.contains("'P@9'") && t.contains("CALL ZZRTB('P@14','L')"), "{t}");
+        assert!(t.contains("ZZRTV('~W'") && !t.contains("ZZRTV('~S'"), "{t}");
     }
 
     #[test]
