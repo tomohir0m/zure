@@ -192,6 +192,12 @@ pub struct Locate {
     pub units: Vec<String>,
     /// Skip file search.
     pub skip_files: bool,
+    /// Try fix flags on the culprit files.
+    pub fix: bool,
+    /// Fix flags to try (default: per compiler).
+    pub fix_flags: Vec<String>,
+    /// Probe loops inside the culprit routine.
+    pub loops: bool,
 }
 
 impl Default for Locate {
@@ -205,6 +211,9 @@ impl Default for Locate {
             rank: 0,
             units: vec![],
             skip_files: false,
+            fix: true,
+            fix_flags: vec![],
+            loops: true,
         }
     }
 }

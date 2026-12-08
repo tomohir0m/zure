@@ -1449,6 +1449,8 @@ pub struct Opts {
     pub assumed_size: usize,
     /// Append the runtime routine to this file.
     pub runtime: bool,
+    /// Unit whose top-level loops get a trace record after them.
+    pub probe: Option<String>,
 }
 
 struct Ex<'a> {
@@ -1850,6 +1852,120 @@ fn form_comment(l: &str) -> bool {
     matches!(l.chars().next(), Some('C' | 'c' | '*'))
 }
 
+fn directive_words(line: &str) -> Vec<String> {
+    let t = line.trim_start();
+    t.get(2..).unwrap_or("").split_whitespace().map(|w| w.to_ascii_lowercase()).collect()
+}
+
+/// Label of a DO statement (`Some("")` for block DO), or None if not a DO.
+fn do_label(ns: &str) -> Option<String> {
+    let id = ident(ns);
+    let ns = match ns[id.len()..].strip_prefix(':') {
+        Some(r) if !id.is_empty() && !r.starts_with(':') => r,
+        _ => ns,
+    };
+    let r = ns.strip_prefix("DO")?;
+    if r.is_empty() || r.starts_with("WHILE(") || r.starts_with("CONCURRENT(") {
+        return Some(String::new());
+    }
+    let d = r.bytes().take_while(|c| c.is_ascii_digit()).count();
+    let body = r[d..].strip_prefix(',').unwrap_or(&r[d..]);
+    let lhs = body.split('=').next().unwrap_or("");
+    let is_loop = body.starts_with("WHILE(")
+        || (has_top_eq(body) && split_top(body, b',').len() >= 2 && !lhs.is_empty() && lhs.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'));
+    is_loop.then(|| r[..d].to_string())
+}
+
+/// Top-level loops (DO statement, terminating statement) between statements `from` and `to`,
+/// outside BLOCK/ASSOCIATE/SELECT constructs and OpenMP parallel regions. None with OpenACC.
+fn loop_spans(lines: &[String], stmts: &[Stmt], from: usize, to: usize) -> Vec<(usize, usize)> {
+    let lo = stmts.get(from).map_or(0, |s| s.first);
+    let hi = stmts.get(to).map_or(lines.len(), |s| s.first);
+    if lines[lo..hi].iter().any(|l| is_directive(l) && l.trim_start()[2..].to_ascii_lowercase().starts_with("acc")) {
+        return vec![];
+    }
+    let mut out = Vec::new();
+    // (start stmt, label or "", probe-able)
+    let mut open: Vec<(usize, String, bool)> = Vec::new();
+    let (mut cons, mut par) = (0usize, 0usize);
+    let mut line = lo;
+    for si in from..to.min(stmts.len()) {
+        let st = &stmts[si];
+        while line < st.first {
+            if is_directive(&lines[line]) {
+                let w = directive_words(&lines[line]);
+                let (w0, w1, w2) = (w.first().map_or("", |x| x.as_str()), w.get(1).map_or("", |x| x.as_str()), w.get(2).map_or("", |x| x.as_str()));
+                let combined = matches!(w2, "do" | "sections" | "workshare" | "loop");
+                if w0 == "omp" && w1 == "parallel" && !combined {
+                    par += 1;
+                } else if w0 == "omp" && w1 == "end" && w2 == "parallel" && !matches!(w.get(3).map(|x| x.as_str()), Some("do" | "sections" | "workshare" | "loop")) {
+                    par = par.saturating_sub(1);
+                }
+            }
+            line += 1;
+        }
+        line = st.last + 1;
+        let ns = &st.ns;
+        let id = ident(ns);
+        let body = match ns[id.len()..].strip_prefix(':') {
+            Some(r) if !id.is_empty() && !r.starts_with(':') => r,
+            _ => ns.as_str(),
+        };
+        if body == "BLOCK" || ["ASSOCIATE(", "SELECTTYPE(", "SELECTRANK(", "SELECTCASE("].iter().any(|k| body.starts_with(k)) {
+            cons += 1;
+        } else if (ns.starts_with("ENDBLOCK") && !ns.starts_with("ENDBLOCKDATA")) || ns.starts_with("ENDASSOCIATE") || ns.starts_with("ENDSELECT") {
+            cons = cons.saturating_sub(1);
+        }
+        let mut closed = None;
+        if let Some(l) = do_label(ns) {
+            open.push((si, l, cons == 0 && par == 0));
+        } else if ns.starts_with("ENDDO") {
+            if open.last().is_some_and(|o| o.1.is_empty()) {
+                closed = open.pop();
+            }
+        }
+        if let Some(l) = &st.label {
+            while open.last().is_some_and(|o| &o.1 == l) {
+                closed = open.pop();
+            }
+        }
+        if let Some((s0, _, ok)) = closed {
+            if open.is_empty() && ok {
+                out.push((s0, si));
+            }
+        }
+    }
+    out
+}
+
+/// Local variables assigned in statements `a..=b` (left-hand side roots).
+fn assigned(u: &Unit, stmts: &[Stmt], a: usize, b: usize) -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    for st in &stmts[a..=b] {
+        let mut ns = st.ns.as_str();
+        if ns.starts_with("IF(") {
+            let c = match_paren(ns, 2);
+            ns = &ns[(c + 1).min(ns.len())..];
+        }
+        if do_label(ns).is_some() || !has_top_eq(ns) {
+            continue;
+        }
+        let id = ident(ns);
+        if id.is_empty() || v.iter().any(|x| x == id) {
+            continue;
+        }
+        let rest = &ns[id.len()..];
+        if !(rest.starts_with('=') || rest.starts_with('(') || rest.starts_with('%')) {
+            continue;
+        }
+        if rest.starts_with('(') && !u.has_dims(id) && !matches!(u.ty_of(id), Some(Ty::Derived(_))) {
+            continue;
+        }
+        v.push(id.to_string());
+    }
+    v
+}
+
 pub struct Instrumented {
     pub text: String,
     pub units: Vec<UnitInfo>,
@@ -1913,6 +2029,31 @@ pub fn instrument(
         }
         let ex = Ex { types: &types, assumed: opts.assumed_size, scope };
         let (ev, xv) = traced(u, &u.args, &res, &all, globals, &ex, &unit_names);
+        let exit_at = u.contains.unwrap_or(end);
+        let entry_at = u.first_exec.unwrap_or(exit_at);
+        // loop probes: unit's traced variables plus locals assigned in the loop
+        let mut probes: Vec<(usize, usize, Vec<TVar>)> = Vec::new();
+        if opts.probe.as_deref() == Some(u.name.as_str()) {
+            for (a0, b0) in loop_spans(&lines, stmts, entry_at, exit_at) {
+                let mut pv: Vec<TVar> = xv.clone();
+                for n in assigned(u, stmts, a0, b0) {
+                    if pv.iter().any(|t| t.root == n) || u.args.contains(&n) || u.commons.iter().any(|c| c.1 == n) {
+                        continue;
+                    }
+                    let d = u.decls.get(&n).cloned().unwrap_or_default();
+                    if d.param || d.external || d.pointer {
+                        continue;
+                    }
+                    let Some(ty) = d.ty.clone().or_else(|| u.ty_of(&n)) else { continue };
+                    let k = pv.len();
+                    ex.expand(format!("~{n}"), n.clone(), &d, &ty, &[], None, 0, &mut pv);
+                    for t in &mut pv[k..] {
+                        t.root = n.clone();
+                    }
+                }
+                probes.push((a0, b0, pv));
+            }
+        }
         let mut params = globals.params.clone();
         params.extend(u.params.iter().map(|(k, v)| (k.clone(), *v)));
         let info = |name: &str, vars: &[&[TVar]]| {
@@ -1924,12 +2065,32 @@ pub fn instrument(
             }
             UnitInfo { name: name.to_string(), file: rel.to_string(), dims }
         };
-        infos.push(info(&u.name, &[&ev, &xv]));
+        let pvars: Vec<TVar> = probes.iter().flat_map(|p| p.2.iter().cloned()).collect();
+        infos.push(info(&u.name, &[&ev, &xv, &pvars]));
+        for (a0, b0, pv) in &probes {
+            if replace.contains_key(&stmts[*b0].first) || u.returns.iter().any(|r| r.0 == *b0) || u.entries.iter().any(|e| e.0 == *b0) {
+                continue;
+            }
+            // after the loop and any closing directives (!$omp end parallel do)
+            let mut p = stmts[*b0].last;
+            let mut k = p + 1;
+            while k < lines.len() {
+                let t = lines[k].trim();
+                if t.is_empty() {
+                    k += 1;
+                } else if is_directive(&lines[k]) && directive_words(&lines[k]).get(1).is_some_and(|w| w == "end") {
+                    p = k;
+                    k += 1;
+                } else {
+                    break;
+                }
+            }
+            let name = format!("{}@{}", u.name, stmts[*a0].first + 1);
+            after.entry(p).or_default().extend(trace_block(form, &name, 'L', pv));
+        }
 
         let multi = !u.entries.is_empty();
         after.entry(stmts[anchor].last).or_default().extend(rt_decls(form, multi));
-        let exit_at = u.contains.unwrap_or(end);
-        let entry_at = u.first_exec.unwrap_or(exit_at);
         // ZZRTEN is written only by the tracing thread: safe if locals are static (-fno-automatic, -save)
         let set_en = |k: usize| emit(form, None, &format!("IF(ZZRTLU.NE.0)ZZRTEN={k}"));
         let mut eb = trace_block(form, &u.name, 'E', &ev);
@@ -2267,12 +2428,66 @@ mod tests {
 
     fn run(src: &str, form: Form) -> (String, Vec<UnitInfo>) {
         let g = Globals::default();
-        let o = Opts { assumed_size: 1, runtime: false };
+        let o = Opts { assumed_size: 1, runtime: false, probe: None };
         let r = instrument(src, form, "a", Path::new("."), &[], &g, &|_| true, &o).unwrap();
         // join continuation lines
         assert!(r.text.lines().all(|l| form == Form::Free || l.chars().count() <= 72), "fixed-form line too long");
         let t = r.text.replace("&\n     &", "").replace("\n     &", "");
         (t, r.units)
+    }
+
+    fn probe(src: &str, form: Form, unit: &str) -> String {
+        let g = Globals::default();
+        let o = Opts { assumed_size: 1, runtime: false, probe: Some(unit.into()) };
+        let r = instrument(src, form, "a", Path::new("."), &[], &g, &|_| true, &o).unwrap();
+        r.text.replace("&\n     &", "").replace("\n     &", "")
+    }
+
+    #[test]
+    fn loop_probes() {
+        let src = "      SUBROUTINE S(N, A, B)
+      INTEGER N, I, J
+      DOUBLE PRECISION A(N), B(N), T, W(10)
+      DO 10 I = 1, N
+      DO 10 J = 1, N
+         T = A(J)
+   10 B(I) = T
+      DO20 K = 1, 2
+   20 CONTINUE
+      DOUBLE = 1.0
+      DO I = 1, N
+         IF (I .GT. 1) W(1) = A(I)
+      END DO
+!$OMP PARALLEL DO
+      DO 30 I = 1, N
+         A(I) = 0
+   30 CONTINUE
+!$OMP END PARALLEL DO
+!$OMP PARALLEL
+!$OMP DO
+      DO 40 I = 1, N
+         A(I) = 1
+   40 CONTINUE
+!$OMP END DO
+!$OMP END PARALLEL
+      END
+";
+        let t = probe(src, Form::Fixed(72), "S");
+        // shared termination: one probe after label 10, with the loop's locals
+        let p1 = t.find("      CALL ZZRTB('S@4','L')").expect(&t);
+        assert!(t[..p1].ends_with("   10 B(I) = T\n"), "{t}");
+        let blk = &t[p1..t.find("CALL ZZRTB('S@8','L')").expect(&t)];
+        assert!(blk.contains("ZZRTV('~T'") && blk.contains("ZZRTV('B'"), "{blk}");
+        assert!(!t.contains("'S@5'"), "inner loop not probed");
+        // block DO, local array assigned under logical IF
+        let p3 = t.find("      CALL ZZRTB('S@11','L')").expect(&t);
+        assert!(t[..p3].ends_with("      END DO\n"), "{t}");
+        assert!(t[p3..].contains("ZZRTV('~W'"), "{t}");
+        // combined parallel do: after the closing directive; plain parallel region: none
+        let p4 = t.find("      CALL ZZRTB('S@15','L')").expect(&t);
+        assert!(t[..p4].ends_with("!$OMP END PARALLEL DO\n"), "{t}");
+        assert!(!t.contains("'S@21'"), "{t}");
+        assert!(!t.contains("DOUBLE'") && !t.contains("'S@10'"), "assignment to DOUBLE is not a loop");
     }
 
     #[test]
@@ -2412,7 +2627,7 @@ end module
   call other(g, h)
 end subroutine
 ";
-        let o = Opts { assumed_size: 1, runtime: false };
+        let o = Opts { assumed_size: 1, runtime: false, probe: None };
         let r = instrument(src, Form::Free, "a", Path::new("."), &[], &g, &|_| true, &o).unwrap();
         let t = r.text.replace("&\n     &", "");
         assert!(t.contains("'X%A'") && !t.contains("X%B"), "private component: {t}");
@@ -2513,7 +2728,7 @@ end subroutine
       END
 ";
         let g = Globals::default();
-        let o = Opts { assumed_size: 1, runtime: false };
+        let o = Opts { assumed_size: 1, runtime: false, probe: None };
         let r = instrument(src, Form::Fixed(72), "a", &dir, &[], &g, &|_| true, &o).unwrap();
         assert!(r.text.contains("INCLUDE 'imp.inc'
       INTEGER*4 ZZRTON"), "{}", r.text);

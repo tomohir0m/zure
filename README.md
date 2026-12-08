@@ -4,7 +4,7 @@
 
 [日本語](README.ja.md)
 
-A TUI tool that builds and runs the same Fortran program with several compilers and optimization flags, detects drift in the numerical results, and pinpoints the file, the subroutine and the call number where the drift begins.
+A TUI tool that builds and runs the same Fortran program with several compilers and optimization flags, detects drift in the numerical results, pinpoints the file, the subroutine, the call number and the loop where the drift begins, and verifies which compiler flags remove it.
 
 ![zure TUI](docs/tui.svg)
 
@@ -18,6 +18,9 @@ A TUI tool that builds and runs the same Fortran program with several compilers 
 - Root-cause search (`locate`)
   1. File search: links objects built with baseline / target flags together and finds the minimal set of sources causing the drift by delta debugging (ddmin)
   2. Subroutine trace: instruments the sources automatically, records arguments, COMMON, module variables and host variables at entry and exit, and finds the first call that drifts
+  3. Loop search: records again after each top-level loop of that subroutine and finds the loop where the drift appears
+  4. Fix verification: rebuilds the culprit files with candidate flags (`-ffp-contract=off`, `-fno-associative-math`, `-fp-model=precise`, ...) and reports the smallest set that removes the drift
+- Cross-machine comparison: `zure record` on each machine, `zure diff` anywhere (old system vs. new system, or long batch jobs)
 - Supports fixed-form FORTRAN 77 (COMMON, INCLUDE, implicit typing, statement functions, ENTRY, labeled RETURN/END) through modern Fortran (modules, derived types, `allocatable`/`pointer`/`optional`, `contains`). `.F`/`.F90` files containing `#ifdef` are preprocessed first, with each build's flags (module order and type information too). `;`-separated statements and wide fixed form (`-ffixed-line-length-N`, `-132`, `-extend-source [N]`, `-Mextend` in the build flags) are handled
 - Works with OpenMP (master thread only is recorded) and MPI (one file per rank)
 - Compiled objects are cached by content hash, and independent files are compiled in parallel
@@ -36,6 +39,8 @@ zure                # TUI (r: run, l: locate, p: report, q: quit)
 zure run            # print the table (exit code 1 if any ZURE)
 zure locate "gfortran -O3fm"
 zure report         # write zure-report.md
+zure record "ifort -O2" -o rec_old   # instrumented run, outputs and trace stored in rec_old/
+zure diff rec_old rec_new            # compare two records (exit code 1 if ZURE)
 ```
 
 ```
@@ -64,8 +69,28 @@ files: flux.f
   origin: inside CALC_FLUX (between entry and return)
 → first beyond tolerance: flux.f, subroutine CALC_FLUX (call #42, exit)
   ...
-hint: FMA contraction changes rounding; try -ffp-contract=off for CALC_FLUX
+→ loop: flux.f, subroutine CALC_FLUX (call #3, after loop at line 4)
+  variable: COMMON /WORK/ G(2)
+  ...
+✓ fix: add -ffp-contract=off -fno-associative-math to flux.f → ✓ identical
 ```
+
+### Across machines
+
+When the builds cannot run side by side (a new system, another compiler installed elsewhere, batch jobs), record on each machine and compare the records:
+
+```sh
+# on machine A and machine B (same sources and zure.toml)
+zure record "ifort -O2" -o rec_a
+zure record "ifx -O2"   -o rec_b
+# copy rec_a/ and rec_b/ to one place
+zure diff rec_a rec_b
+→ first difference: record 1234: flux.f, subroutine CALC_FLUX (call #3, exit)
+  variables: COMMON /STATE/ F
+for values, record again on both machines with --from 1234 and diff those records
+```
+
+The first `diff` compares digests and names the subroutine call and variables; recording again with `--from` gives the values. A record holds `manifest.json` and `run/` (outputs and trace); `build/` is not needed for `diff`.
 
 ## Configuration
 
@@ -134,6 +159,9 @@ assumed_size = 1                     # elements recorded from assumed-size (*) a
 rank = 0                             # MPI rank to compare
 units = []                           # subroutine names to instrument (glob)
 skip_files = false
+loops = true                         # search loops inside the culprit subroutine
+fix = true                           # verify fix flags on the culprit files
+fix_flags = []                       # flags to try (default: per compiler)
 ```
 
 ## Verdicts
@@ -166,6 +194,8 @@ skip_files = false
   - A difference at entry is ignored if the same call's exit (and every record in between) matches: the value was not used (output-only argument, uninitialized work array)
 - Both the first bit difference and the first point beyond tolerance are shown
 - If instrumentation makes the drift vanish (a heisenbug from changed optimization), zure retries with the culprit files left uninstrumented and shows the drift at the calls into them
+- Loop search: when the drift arises inside a subroutine, a record is added after each top-level `DO` loop of it (block and labeled `DO`, shared terminators, after `!$omp end parallel do`), with the subroutine's variables and the locals assigned in the loop. Records sit outside loops, so loop vectorization is kept
+- Fix verification: the culprit files (or the culprit subroutine's file) are rebuilt with the target flags plus each candidate flag, the rest unchanged, and the program is run and judged. If no single flag works, all together are tried and reduced to the smallest working set by ddmin. With `project.build`, flags are added to the whole build. Candidates: gfortran `-ffp-contract=off`, `-fno-tree-vectorize` (and `-fno-associative-math`, `-fno-reciprocal-math`, `-fno-fast-math` with fast-math); flang `-ffp-contract=off`; ifx/ifort `-fp-model=precise`, `-no-fma`, `-no-vec`; nvfortran `-Mnofma`, `-Kieee`, `-Mnovect`
 
 The instrumented source can be inspected with `zure instrument <file>`. Work files and the compile cache live in `.zure/`.
 
@@ -178,6 +208,8 @@ The instrumented source can be inspected with `zure instrument <file>`. Work fil
 - Character, procedure pointers and `CLASS(*)` are not recorded
 - `MODULE PROCEDURE` bodies of separate module procedures are not instrumented
 - An input argument that differs at entry and is then read is reported at entry, even when it is uninitialized memory
+- Loops inside `BLOCK` / `ASSOCIATE` / `SELECT`, OpenMP parallel regions (other than combined `parallel do`) and units using OpenACC are not searched; line numbers refer to the preprocessed source for files with `#ifdef`
+- `zure diff` needs records of the same sources on machines with the same byte order
 
 ## Demos
 

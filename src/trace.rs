@@ -157,6 +157,8 @@ pub struct TraceResult {
 pub fn var_desc(label: &str) -> String {
     if let Some(r) = label.strip_prefix('=') {
         format!("result {r}")
+    } else if let Some(r) = label.strip_prefix('~') {
+        format!("local {r}")
     } else if let Some(r) = label.strip_prefix('^') {
         format!("host {r}")
     } else if let Some((m, v)) = label.split_once("::") {
@@ -215,6 +217,65 @@ fn same_shape(a: &Event, b: &Event) -> Option<String> {
     None
 }
 
+/// Unit name and source line of a loop probe event (`UNIT@line`).
+fn split_probe(name: &str) -> (&str, &str) {
+    name.split_once('@').unwrap_or((name, ""))
+}
+
+/// Where a digest record sits: unit, entry/exit/loop, call number, differing variables.
+#[derive(Debug, Clone)]
+pub struct DigestAt {
+    pub unit: String,
+    pub at: String,
+    pub call: u64,
+    pub vars: Vec<String>,
+}
+
+/// Describe record `k` of two digest traces.
+pub fn describe(base: &Path, tgt: &Path, rank: usize, k: u64) -> Result<Option<DigestAt>> {
+    let mut ra = Reader::open(&find_trace(base, rank))?;
+    let mut rb = Reader::open(&find_trace(tgt, rank))?;
+    let mut calls: HashMap<String, u64> = HashMap::new();
+    let mut stack: Vec<u64> = Vec::new();
+    let mut rec = 0u64;
+    while let (Some(a), Some(b)) = (ra.next()?, rb.next()?) {
+        rec += 1;
+        let call = if a.tag == 'E' {
+            let c = calls.entry(a.name.clone()).or_insert(0);
+            *c += 1;
+            *c
+        } else {
+            stack.last().copied().unwrap_or(0)
+        };
+        if rec == k {
+            let (u, line) = split_probe(&a.name);
+            let vars = a
+                .vars
+                .iter()
+                .zip(&b.vars)
+                .filter(|(x, y)| match (&x.data, &y.data) {
+                    (Data::Digest(p), Data::Digest(q)) => p != q,
+                    (Data::Full { bytes: p, .. }, Data::Full { bytes: q, .. }) => p != q,
+                    _ => true,
+                })
+                .map(|(x, _)| var_desc(&x.label))
+                .collect();
+            let at = match a.tag {
+                'E' => "entry".to_string(),
+                'L' => format!("after loop at line {line}"),
+                _ => "exit".to_string(),
+            };
+            return Ok(Some(DigestAt { unit: u.to_string(), at, call, vars }));
+        }
+        if a.tag == 'E' {
+            stack.push(call);
+        } else if a.tag == 'X' {
+            stack.pop();
+        }
+    }
+    Ok(None)
+}
+
 /// Pass 1: first record whose digests differ.
 ///
 /// A difference at a call's entry is held back: if the matching exit (and everything
@@ -250,6 +311,10 @@ pub fn digest_scan(base: &Path, tgt: &Path, rank: usize) -> Result<(Option<u64>,
                 pend.push((depth, rec));
             }
             depth += 1;
+        } else if a.tag == 'L' {
+            if differ {
+                return Ok((Some(pend.first().map_or(rec, |p| p.1)), None, rec));
+            }
         } else {
             depth = depth.saturating_sub(1);
             if differ {
@@ -371,9 +436,12 @@ pub fn compare(
                 let (va, vb) = &dec[vi];
                 let (bv, tv) = if i == usize::MAX { (f64::NAN, f64::NAN) } else { (va[i], vb[i]) };
                 let e = err(bv, tv, tol.f32);
-                let info = units.get(&a.name);
+                let (uname, line) = split_probe(&a.name);
+                let info = units.get(uname);
                 let (culprit, where_) = if a.tag == 'X' {
                     (a.name.clone(), format!("inside {} (between entry and return)", a.name))
+                } else if a.tag == 'L' {
+                    (uname.to_string(), format!("inside {uname}, in or before the loop starting at line {line}"))
                 } else {
                     let c = stack.last().map(|s| s.0.clone()).unwrap_or_else(|| "main program".into());
                     (c.clone(), format!("in {c}, before calling {}", a.name))
@@ -384,10 +452,14 @@ pub fn compare(
                 }
                 Hit {
                     record: res.records,
-                    unit: a.name.clone(),
+                    unit: uname.to_string(),
                     file: info.map(|u| u.file.clone()).unwrap_or_default(),
                     call,
-                    at: if a.tag == 'E' { "entry".into() } else { "exit".into() },
+                    at: match a.tag {
+                        'E' => "entry".into(),
+                        'L' => format!("after loop at line {line}"),
+                        _ => "exit".into(),
+                    },
                     var: var_desc(&x.label),
                     index: if i == usize::MAX {
                         " (bitwise)".into()
@@ -423,7 +495,7 @@ pub fn compare(
         }
         if a.tag == 'E' {
             stack.push((a.name.clone(), call));
-        } else {
+        } else if a.tag == 'X' {
             stack.pop();
         }
     }
@@ -522,5 +594,30 @@ mod tests {
         mk("b", -3.0, 6.0, 2.0, 2);
         let h = compare(&pa, &pb, 0, &HashMap::new(), 0, &tol).unwrap().first_significant.unwrap();
         assert_eq!((h.unit.as_str(), h.at.as_str()), ("CALC", "entry"));
+    }
+
+    #[test]
+    fn loop_probe_events() {
+        let dir = std::env::temp_dir().join(format!("zure_probe_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, g: f64| {
+            let mut v = Vec::new();
+            ev(&mut v, 2, b'E', "CALC", &[("X", 1, &[1.0])]);
+            ev(&mut v, 2, b'L', "CALC@12", &[("~T", 1, &[g])]);
+            ev(&mut v, 2, b'X', "CALC", &[("X", 1, &[g])]);
+            let p = dir.join(name);
+            std::fs::write(&p, v).unwrap();
+            p
+        };
+        let (a, b) = (write("a", 1.0), write("b", 1.0 + 1e-15));
+        let tol = Tol { abs: 0.0, rel: 1e-12, ulp: 0, f32: false, auto_abs: false };
+        let r = compare(&a, &b, 0, &HashMap::new(), 0, &tol).unwrap();
+        let h = r.first_diff.unwrap();
+        assert_eq!((h.unit.as_str(), h.at.as_str(), h.call, h.var.as_str()), ("CALC", "after loop at line 12", 1, "local T"));
+        let (k, _, _) = digest_scan(&a, &b, 0).unwrap();
+        assert_eq!(k, Some(2));
+        let d = describe(&a, &b, 0, 2).unwrap().unwrap();
+        assert_eq!((d.unit.as_str(), d.at.as_str(), d.call), ("CALC", "after loop at line 12", 1));
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

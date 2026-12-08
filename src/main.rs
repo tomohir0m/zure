@@ -36,6 +36,18 @@ enum Cmd {
     },
     /// Find where a build starts to drift from the baseline
     Locate { build: String },
+    /// Build a target instrumented, run it and store outputs and trace (for `zure diff`)
+    Record {
+        build: String,
+        /// Output directory (default: .zure/record/<build>)
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Full values from this trace record on (from a previous `zure diff`)
+        #[arg(long)]
+        from: Option<u64>,
+    },
+    /// Compare two records, e.g. made on different machines
+    Diff { a: PathBuf, b: PathBuf },
     /// Write a Markdown report from the last results
     Report {
         #[arg(short, long, default_value = "zure-report.md")]
@@ -49,6 +61,9 @@ enum Cmd {
         /// Fixed-form width (default: from zure.toml build flags, else 72)
         #[arg(long)]
         width: Option<usize>,
+        /// Also trace after each top-level loop of this unit
+        #[arg(long)]
+        probe: Option<String>,
     },
 }
 
@@ -91,7 +106,7 @@ fn real_main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd.unwrap_or(Cmd::Tui) {
         Cmd::Init => init(&cli.config),
-        Cmd::Instrument { file, width } => {
+        Cmd::Instrument { file, width, probe } => {
             let width = width.unwrap_or_else(|| {
                 Config::load(&cli.config)
                     .map(|c| fortran::fixed_width(&c.builds.iter().flat_map(|b| b.flags.clone()).collect::<Vec<_>>()))
@@ -100,7 +115,7 @@ fn real_main() -> Result<()> {
             let text = String::from_utf8_lossy(&std::fs::read(&file)?).into_owned();
             let g = fortran::scan_globals(&[(file.clone(), text.clone())], &[], width);
             let dir = file.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-            let o = fortran::Opts { assumed_size: 1, runtime: true };
+            let o = fortran::Opts { assumed_size: 1, runtime: true, probe: probe.map(|p| p.to_ascii_uppercase()) };
             let r = fortran::instrument(&text, fortran::form_of(&file, width), &file.to_string_lossy(), &dir, &[], &g, &|_| true, &o)?;
             print!("{}", r.text);
             Ok(())
@@ -118,6 +133,18 @@ fn real_main() -> Result<()> {
             let r = engine::locate(&cfg, &build, &stderr_sink(false))?;
             print!("{}", report::locate_text(&r));
             Ok(())
+        }
+        Cmd::Record { build, out, from } => {
+            let cfg = Config::load(&cli.config)?;
+            let d = engine::record(&cfg, &build, out.as_deref(), from, &stderr_sink(false))?;
+            println!("{}", d.display());
+            Ok(())
+        }
+        Cmd::Diff { a, b } => {
+            let cfg = Config::load(&cli.config)?;
+            let (text, bad) = engine::diff_records(&cfg, &a, &b)?;
+            print!("{text}");
+            std::process::exit(if bad { 1 } else { 0 });
         }
         Cmd::Report { output } => {
             let cfg = Config::load(&cli.config)?;

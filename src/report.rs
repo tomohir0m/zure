@@ -3,7 +3,7 @@
 use crate::compare::Verdict;
 use crate::config::Config;
 use crate::engine::{LocateReport, Results};
-use crate::trace::Hit;
+use crate::trace::{Hit, TraceResult};
 use std::fmt::Write;
 
 pub fn sci(x: f64) -> String {
@@ -63,6 +63,27 @@ pub fn hit_text(h: &Hit) -> String {
     )
 }
 
+pub fn trace_text(t: &TraceResult) -> String {
+    let mut s = String::new();
+    if let Some(h) = &t.first_diff {
+        let _ = writeln!(s, "→ first zure: {}", hit_text(h));
+    }
+    if let Some(h) = &t.first_significant {
+        let same = t.first_diff.as_ref().map_or(false, |f| f.record == h.record);
+        if !same {
+            let _ = writeln!(s, "→ first beyond tolerance: {}", hit_text(h));
+        }
+    }
+    if let Some(d) = &t.divergence {
+        let _ = writeln!(s, "control flow: {d}");
+    }
+    if t.truncated {
+        let _ = writeln!(s, "(trace truncated at locate.trace_limit)");
+    }
+    let _ = writeln!(s, "{} trace records compared", t.records);
+    s
+}
+
 pub fn locate_text(r: &LocateReport) -> String {
     let mut s = String::new();
     let _ = writeln!(s, "target {} vs baseline {}: {}", r.target, r.baseline, r.verdict.text());
@@ -73,25 +94,23 @@ pub fn locate_text(r: &LocateReport) -> String {
         let _ = writeln!(s, "files: {n}");
     }
     if let Some(t) = &r.trace {
-        if let Some(h) = &t.first_diff {
-            let _ = writeln!(s, "→ first zure: {}", hit_text(h));
-        }
-        if let Some(h) = &t.first_significant {
-            let same = t.first_diff.as_ref().map_or(false, |f| f.record == h.record);
-            if !same {
-                let _ = writeln!(s, "→ first beyond tolerance: {}", hit_text(h));
-            }
-        }
-        if let Some(d) = &t.divergence {
-            let _ = writeln!(s, "control flow: {d}");
-        }
-        if t.truncated {
-            let _ = writeln!(s, "(trace truncated at locate.trace_limit)");
-        }
-        let _ = writeln!(s, "{} trace records compared", t.records);
+        s += &trace_text(t);
     }
     if let Some(n) = &r.trace_note {
         let _ = writeln!(s, "note: {n}");
+    }
+    if let Some(h) = &r.loop_hit {
+        let _ = writeln!(s, "→ loop: {}", hit_text(h));
+    }
+    if let Some(n) = &r.loop_note {
+        let _ = writeln!(s, "loop: {n}");
+    }
+    for f in &r.fixes {
+        let to = if f.files.is_empty() { "the whole build".to_string() } else { f.files.join(", ") };
+        let _ = writeln!(s, "✓ fix: add {} to {to} → {}", f.flags.join(" "), f.verdict.text());
+    }
+    if let Some(n) = &r.fix_note {
+        let _ = writeln!(s, "fix: {n}");
     }
     for h in &r.hints {
         let _ = writeln!(s, "hint: {h}");
@@ -118,7 +137,8 @@ pub fn hints(cfg: &Config, bi: usize, ti: usize, r: &LocateReport) -> Vec<String
         v.push(format!("FMA contraction changes rounding; try -ffp-contract=off for {unit}"));
     }
     if has("O3") || has("ftree-vectorize") {
-        v.push(format!("vectorized reductions reorder sums; check loops accumulating values in {unit}"));
+        let lp = r.loop_hit.as_ref().and_then(|h| h.at.strip_prefix("after loop at line ")).map(|l| format!("the loop at line {l} of {unit}"));
+        v.push(format!("vectorized reductions reorder sums; check {}", lp.unwrap_or_else(|| format!("loops accumulating values in {unit}"))));
     }
     if cfg.compiler_cmd(&b.compiler) != cfg.compiler_cmd(&t.compiler) {
         v.push(format!(

@@ -159,7 +159,7 @@ impl Key {
 }
 
 /// `<cmd> --version` output, cached per command.
-fn compiler_version(cmd: &str) -> String {
+pub fn compiler_version(cmd: &str) -> String {
     static V: std::sync::OnceLock<Mutex<HashMap<String, String>>> = std::sync::OnceLock::new();
     let m = V.get_or_init(Default::default);
     if let Some(v) = m.lock().unwrap().get(cmd) {

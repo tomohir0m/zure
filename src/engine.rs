@@ -4,7 +4,7 @@ use crate::build::{self, compile_all, exe_name, link, strip_std, Src, Toolchain}
 use crate::compare::{diff, noise_floor, Diff, RunData, Tol, Verdict};
 use crate::config::{slug, Build, Config};
 use crate::fortran::{self, Globals, Opts, UnitInfo};
-use crate::trace::{self, TraceResult};
+use crate::trace::{self, Hit, TraceResult};
 use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -54,7 +54,25 @@ pub struct LocateReport {
     pub files_note: Option<String>,
     pub trace: Option<TraceResult>,
     pub trace_note: Option<String>,
+    /// stage 3: first difference at a loop inside the culprit routine
+    #[serde(default)]
+    pub loop_hit: Option<Hit>,
+    #[serde(default)]
+    pub loop_note: Option<String>,
+    /// flags verified to remove the zure
+    #[serde(default)]
+    pub fixes: Vec<Fix>,
+    #[serde(default)]
+    pub fix_note: Option<String>,
     pub hints: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Fix {
+    pub flags: Vec<String>,
+    /// files the flags were added to (empty: whole build)
+    pub files: Vec<String>,
+    pub verdict: Verdict,
 }
 
 fn results_path(cfg: &Config) -> PathBuf {
@@ -373,6 +391,15 @@ fn ddmin(items: Vec<usize>, test: &mut dyn FnMut(&[usize]) -> Result<bool>) -> R
 struct Traced {
     exe: PathBuf,
     units: Vec<UnitInfo>,
+    /// hash of the instrumented sources
+    hash: u64,
+    /// loop probes inserted
+    probes: usize,
+}
+
+/// FNV-1a: stable across platforms and toolchains.
+fn fnv(h: u64, b: &[u8]) -> u64 {
+    b.iter().fold(h, |h, &c| (h ^ c as u64).wrapping_mul(0x100000001b3))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -383,6 +410,7 @@ fn traced_exe(
     file_flags: &[Vec<String>],
     lflags: &[String],
     dir: &Path,
+    probe: Option<&str>,
 ) -> Result<Traced> {
     let cfg = cx.cfg;
     let filt = |name: &str| cfg.locate.units.is_empty() || cfg.locate.units.iter().any(|p| wild(p, name));
@@ -390,15 +418,21 @@ fn traced_exe(
     let mut units = Vec::new();
     let mut srcs = Vec::new();
     let mut first = true;
+    let mut hash = 0xcbf29ce484222325u64;
+    let mut probes = 0;
     for (i, p) in cx.files.iter().enumerate() {
         let mut text = None;
         if instrument[i] {
             let src = cx.source(b, &file_flags[i], p)?;
-            let opts = Opts { assumed_size: cfg.locate.assumed_size, runtime: first };
+            let opts = Opts { assumed_size: cfg.locate.assumed_size, runtime: first, probe: probe.map(String::from) };
             first = false;
             let dirp = p.parent().unwrap_or(Path::new("."));
             let r = fortran::instrument(&src, fortran::form_of(p, cx.width), &rel(cfg, p), dirp, &cx.incs, globals, &filt, &opts)?;
             units.extend(r.units);
+            hash = fnv(fnv(hash, rel(cfg, p).as_bytes()), r.text.as_bytes());
+            if let Some(u) = probe {
+                probes += r.text.matches(&format!("ZZRTB('{u}@")).count();
+            }
             text = Some(Arc::new(r.text));
         }
         srcs.push(Src { path: p.clone(), text, flags: strip_std(&file_flags[i]) });
@@ -415,7 +449,7 @@ fn traced_exe(
     } else {
         cx.link_exe(b, srcs, &strip_std(lflags), dir, cx.jobs)?
     };
-    Ok(Traced { exe, units })
+    Ok(Traced { exe, units, hash, probes })
 }
 
 fn trace_run(cfg: &Config, exe: &Path, dir: &Path, env: &BTreeMap<String, String>, from: u64, lim: u64, dlim: i64) -> Result<(RunData, PathBuf)> {
@@ -465,6 +499,32 @@ fn trace_pair(cx: &Cx, base: (&Path, &Build), tgt: (&Path, &Build), dir: &Path, 
     Ok((r, tdata))
 }
 
+/// Flags that commonly restore reproducibility, per compiler family.
+fn fix_candidates(cmd: &str, tflags: &[String]) -> Vec<String> {
+    let name = Path::new(cmd).file_stem().and_then(|s| s.to_str()).unwrap_or(cmd).to_ascii_lowercase();
+    let fast = tflags.iter().any(|f| f.contains("fast-math") || f == "-Ofast");
+    let v: Vec<&str> = if name.contains("gfortran") || name.starts_with("gcc") {
+        let mut v = vec!["-ffp-contract=off", "-fno-tree-vectorize"];
+        if fast {
+            v.extend(["-fno-associative-math", "-fno-reciprocal-math", "-fno-fast-math"]);
+        }
+        v
+    } else if name.contains("flang") {
+        let mut v = vec!["-ffp-contract=off"];
+        if fast {
+            v.push("-fno-fast-math");
+        }
+        v
+    } else if name.starts_with("ifx") || name.starts_with("ifort") {
+        vec!["-fp-model=precise", "-no-fma", "-no-vec"]
+    } else if name.starts_with("nvfortran") || name.starts_with("pgf") {
+        vec!["-Mnofma", "-Kieee", "-Mnovect"]
+    } else {
+        vec![]
+    };
+    v.into_iter().filter(|c| !tflags.iter().any(|f| f == c)).map(String::from).collect()
+}
+
 pub fn locate(cfg: &Config, target: &str, sink: &Sink) -> Result<LocateReport> {
     let cx = Cx::new(cfg)?;
     let bi = cfg.baseline();
@@ -507,6 +567,10 @@ pub fn locate(cfg: &Config, target: &str, sink: &Sink) -> Result<LocateReport> {
         files_note: None,
         trace: None,
         trace_note: None,
+        loop_hit: None,
+        loop_note: None,
+        fixes: vec![],
+        fix_note: None,
         hints: vec![],
     };
     if verdict != Verdict::Zure {
@@ -588,32 +652,39 @@ pub fn locate(cfg: &Config, target: &str, sink: &Sink) -> Result<LocateReport> {
     log("stage 2: subroutine trace".into());
     let culprit: Vec<bool> = cx.files.iter().map(|s| rep.files.contains(&rel(cfg, s))).collect();
     let mixed = same && !cx.external() && !rep.files.is_empty();
-    let run_stage = |instr: &[bool], tag: &str| -> Result<(TraceResult, RunData, usize)> {
+    // None: loop probes requested but the unit has none
+    let run_stage = |instr: &[bool], tag: &str, probe: Option<&str>| -> Result<Option<(TraceResult, RunData, usize)>> {
         let d = ldir.join(tag);
         let bflags: Vec<Vec<String>> = vec![bb.flags.clone(); n];
-        let base = traced_exe(&cx, bb, instr, &bflags, &bb.flags, &d.join("bexe"))?;
+        let base = traced_exe(&cx, bb, instr, &bflags, &bb.flags, &d.join("bexe"), probe)?;
+        if probe.is_some() && base.probes == 0 {
+            return Ok(None);
+        }
         let (tflags, lf) = if mixed {
             let f = (0..n).map(|i| if culprit[i] { tb.flags.clone() } else { bb.flags.clone() }).collect();
             (f, if link_target { &tb.flags } else { &bb.flags })
         } else {
             (vec![tb.flags.clone(); n], &tb.flags)
         };
-        let tgt = traced_exe(&cx, tb, instr, &tflags, lf, &d.join("texe"))?;
+        let tgt = traced_exe(&cx, tb, instr, &tflags, lf, &d.join("texe"), probe)?;
         let units: HashMap<String, UnitInfo> = base.units.iter().map(|u| (u.name.clone(), u.clone())).collect();
         let nu = units.len();
         let (tr, tdata) = trace_pair(&cx, (&base.exe, bb), (&tgt.exe, tb), &d, &units, sink)?;
-        Ok((tr, tdata, nu))
+        Ok(Some((tr, tdata, nu)))
     };
+    let some = |r: Result<Option<(TraceResult, RunData, usize)>>| r.and_then(|x| x.ok_or_else(|| anyhow!("no trace")));
     let instr: Vec<bool> = (0..n).map(|i| rep.files.is_empty() || culprit[i]).collect();
-    let (mut tr, tdata, nu) = run_stage(&instr, "trace")?;
+    let (mut tr, tdata, nu) = some(run_stage(&instr, "trace", None))?;
     log(format!("instrumented {nu} units"));
+    let mut boundary = false;
     if verdict == Verdict::Zure && !is_zure(&tdata) {
         let others: Vec<bool> = culprit.iter().map(|c| !c).collect();
         if mixed && others.iter().any(|&x| x) {
             log("zure vanished under instrumentation; retrying with culprit files untouched".into());
-            let (tr2, tdata2, _) = run_stage(&others, "trace_boundary")?;
+            let (tr2, tdata2, _) = some(run_stage(&others, "trace_boundary", None))?;
             if is_zure(&tdata2) {
                 tr = tr2;
+                boundary = true;
                 rep.trace_note = Some(format!(
                     "instrumentation hid the zure; {} left uninstrumented, difference shown at the calls into it",
                     rep.files.join(", ")
@@ -629,13 +700,256 @@ pub fn locate(cfg: &Config, target: &str, sink: &Sink) -> Result<LocateReport> {
         rep.trace_note =
             Some("traces identical: zure originates outside traced units (main program, untraced or pure procedures)".into());
     }
+
+    // ---- stage 3: loops inside the culprit routine
+    let inside = |h: &Option<Hit>| h.as_ref().filter(|h| h.at == "exit" && h.where_.starts_with("inside")).cloned();
+    let (pick_first, target_hit) = match (inside(&tr.first_diff), inside(&tr.first_significant)) {
+        (Some(h), _) => (true, Some(h)),
+        (None, Some(h)) => (false, Some(h)),
+        _ => (false, None),
+    };
+    if let (Some(h), true, false) = (&target_hit, cfg.locate.loops, boundary) {
+        log(format!("stage 3: loops in {}", h.unit));
+        match run_stage(&instr, "loops", Some(&h.unit)) {
+            Ok(None) => rep.loop_note = Some(format!("{} has no top-level loops to probe (outside BLOCK/ASSOCIATE/parallel regions)", h.unit)),
+            Ok(Some((t3, d3, _))) => {
+                let h3 = if pick_first { t3.first_diff } else { t3.first_significant };
+                if verdict == Verdict::Zure && !is_zure(&d3) {
+                    rep.loop_note = Some("loop probes changed optimization; zure did not reproduce".into());
+                } else {
+                    match h3 {
+                        Some(x) if x.at.starts_with("after loop") => rep.loop_hit = Some(x),
+                        Some(x) if x.unit == h.unit && x.at == "exit" => {
+                            rep.loop_note = Some(format!(
+                                "no top-level loop of {} differs before its exit: the difference arises outside loops (or in loops inside BLOCK/ASSOCIATE/parallel regions)",
+                                h.unit
+                            ))
+                        }
+                        _ => rep.loop_note = Some("loop probes did not reproduce the stage 2 difference".into()),
+                    }
+                }
+            }
+            Err(e) => rep.loop_note = Some(format!("loop probes failed: {}", e.to_string().lines().next().unwrap_or(""))),
+        }
+    }
     rep.trace = Some(tr);
+
+    // ---- fix: flags that remove the zure when added to the culprit files
+    if verdict == Verdict::Zure && cfg.locate.fix {
+        let files: Vec<String> = if !rep.files.is_empty() {
+            rep.files.clone()
+        } else {
+            target_hit.iter().chain(rep.trace.as_ref().and_then(|t| t.first_diff.clone()).iter()).map(|h| h.file.clone()).filter(|f| !f.is_empty()).take(1).collect()
+        };
+        let cands = if cfg.locate.fix_flags.is_empty() { fix_candidates(&cfg.compiler_cmd(&tb.compiler), &tb.flags) } else { cfg.locate.fix_flags.clone() };
+        if cands.is_empty() {
+            rep.fix_note = Some("no fix flags known for this compiler (set locate.fix_flags)".into());
+        } else if files.is_empty() && !cx.external() {
+            rep.fix_note = Some("culprit file unknown: fix flags not tried".into());
+        } else {
+            log(format!("fix: trying {} on {}", cands.join(", "), if cx.external() { "the whole build".to_string() } else { files.join(", ") }));
+            let mut k = 0;
+            let mut memo: HashMap<Vec<String>, Verdict> = HashMap::new();
+            let mut try_fix = |extra: &[String]| -> Result<Verdict> {
+                let mut key = extra.to_vec();
+                key.sort();
+                if let Some(v) = memo.get(&key) {
+                    return Ok(*v);
+                }
+                k += 1;
+                let d = ldir.join("fix").join(k.to_string());
+                let mut fl = tb.flags.clone();
+                fl.extend(extra.iter().cloned());
+                let exe = if cx.external() {
+                    build::external_build(cfg, tb, &fl, &d, &[])?
+                } else {
+                    let srcs = cx
+                        .files
+                        .iter()
+                        .map(|p| Src { path: p.clone(), text: None, flags: if files.contains(&rel(cfg, p)) { fl.clone() } else { tb.flags.clone() } })
+                        .collect();
+                    cx.link_exe(tb, srcs, &tb.flags, &d, cx.jobs)?
+                };
+                let data = build::run(cfg, &exe, &d.join("run"), &tb.env)?;
+                let v = judge(cfg, &reference, &data).verdict();
+                memo.insert(key, v);
+                Ok(v)
+            };
+            let mut tried = Vec::new();
+            for c in &cands {
+                let extra = vec![c.clone()];
+                match try_fix(&extra) {
+                    Ok(v) => {
+                        log(format!("  {c} -> {}", v.text()));
+                        if v != Verdict::Zure && v != Verdict::Failed {
+                            rep.fixes.push(Fix { flags: extra, files: if cx.external() { vec![] } else { files.clone() }, verdict: v });
+                        }
+                    }
+                    Err(e) => log(format!("  {c} -> failed: {}", e.to_string().lines().next().unwrap_or(""))),
+                }
+                tried.push(c.clone());
+            }
+            if rep.fixes.is_empty() && cands.len() > 1 {
+                let ok = |v: &Verdict| *v != Verdict::Zure && *v != Verdict::Failed;
+                if let Ok(v) = try_fix(&cands) {
+                    log(format!("  all together -> {}", v.text()));
+                    if ok(&v) {
+                        // smallest combination that still works
+                        let mut best = (cands.clone(), v);
+                        ddmin((0..cands.len()).collect(), &mut |set| {
+                            let fl: Vec<String> = set.iter().map(|&i| cands[i].clone()).collect();
+                            let r = try_fix(&fl).map(|v| {
+                                log(format!("  {} -> {}", fl.join(" "), v.text()));
+                                if ok(&v) && fl.len() < best.0.len() {
+                                    best = (fl.clone(), v);
+                                }
+                                ok(&v)
+                            });
+                            Ok(r.unwrap_or(false))
+                        })?;
+                        rep.fixes.push(Fix { flags: best.0, files: if cx.external() { vec![] } else { files.clone() }, verdict: best.1 });
+                    }
+                }
+            }
+            if rep.fixes.is_empty() {
+                rep.fix_note = Some(format!("none of {} removed the zure", tried.join(", ")));
+            }
+        }
+    }
     rep.hints = crate::report::hints(cfg, bi, ti, &rep);
 
     let mut res = load_results(cfg).unwrap_or_default();
     res.locates.insert(tl.clone(), rep.clone());
     save_results(cfg, &res)?;
     Ok(rep)
+}
+
+/// What `zure record` stored: enough to compare two records made on different machines.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Manifest {
+    pub zure: String,
+    pub build: String,
+    pub compiler: String,
+    pub compiler_version: String,
+    pub flags: Vec<String>,
+    pub host: String,
+    /// FNV-1a of the instrumented sources
+    pub source_hash: String,
+    /// None: digest trace; Some(k): full values from record k
+    pub from: Option<u64>,
+    pub units: Vec<UnitInfo>,
+}
+
+/// Build `build` instrumented, run it and store outputs + trace in a portable directory.
+pub fn record(cfg: &Config, build: &str, out: Option<&Path>, from: Option<u64>, sink: &Sink) -> Result<PathBuf> {
+    let cx = Cx::new(cfg)?;
+    let i = cfg.index_of(build).ok_or_else(|| anyhow!("unknown build: {build}"))?;
+    let b = &cfg.builds[i];
+    let label = cfg.label(i);
+    let dir = out.map(Path::to_path_buf).unwrap_or_else(|| cfg.work_dir().join("record").join(slug(&label)));
+    // the program runs inside the record directory
+    let dir = if dir.is_absolute() { dir } else { std::env::current_dir()?.join(dir) };
+    let n = cx.files.len();
+    sink(Ev::Log(format!("record: {label} -> {}", dir.display())));
+    let t = traced_exe(&cx, b, &vec![true; n], &vec![b.flags.clone(); n], &b.flags, &dir.join("build"), None)?;
+    let lc = &cfg.locate;
+    let (f, lim, dlim) = match from {
+        Some(k) => (k, lc.window, -1),
+        None => (NEVER, 0, lc.trace_limit as i64),
+    };
+    sink(Ev::Log(match from {
+        Some(k) => format!("running: full values from record {k}"),
+        None => "running: digest trace".into(),
+    }));
+    trace_run(cfg, &t.exe, &dir, &b.env, f, lim, dlim)?;
+    let host = std::env::var("HOSTNAME").or_else(|_| std::env::var("COMPUTERNAME")).unwrap_or_default();
+    let m = Manifest {
+        zure: env!("CARGO_PKG_VERSION").into(),
+        build: label,
+        compiler: cfg.compiler_cmd(&b.compiler),
+        compiler_version: build::compiler_version(&cfg.compiler_cmd(&b.compiler)),
+        flags: b.flags.clone(),
+        host,
+        source_hash: format!("{:016x}", t.hash),
+        from,
+        units: t.units,
+    };
+    std::fs::write(dir.join("manifest.json"), serde_json::to_string_pretty(&m)?)?;
+    Ok(dir)
+}
+
+fn manifest(dir: &Path) -> Result<Manifest> {
+    let p = dir.join("manifest.json");
+    let t = std::fs::read_to_string(&p).map_err(|e| anyhow!("{}: {e} (not a zure record?)", p.display()))?;
+    Ok(serde_json::from_str(&t)?)
+}
+
+/// Compare two records (outputs and traces). Returns the text and whether they drift.
+pub fn diff_records(cfg: &Config, a: &Path, b: &Path) -> Result<(String, bool)> {
+    use std::fmt::Write as _;
+    let (ma, mb) = (manifest(a)?, manifest(b)?);
+    let mut s = String::new();
+    for (k, m) in [("A (reference)", &ma), ("B", &mb)] {
+        let host = if m.host.is_empty() { String::new() } else { format!(" on {}", m.host) };
+        let _ = writeln!(s, "{k}: {} ({}){host}", m.build, m.compiler_version.lines().next().unwrap_or(&m.compiler));
+    }
+    if ma.zure != mb.zure {
+        let _ = writeln!(s, "warning: recorded with zure {} and {}", ma.zure, mb.zure);
+    }
+    if ma.source_hash != mb.source_hash {
+        let _ = writeln!(s, "warning: instrumented sources differ (sources or preprocessing); traces may not line up");
+    }
+    if ma.from != mb.from {
+        bail!("records differ in mode (digest / --from): record both the same way");
+    }
+    let tol = Tol::from_cfg(&cfg.compare);
+    let da = build::read_outputs(cfg, &a.join("run"))?;
+    let db = build::read_outputs(cfg, &b.join("run"))?;
+    let d = diff(&da, &db, &tol, None, cfg.noise.factor);
+    let v = d.verdict();
+    let _ = writeln!(
+        s,
+        "outputs: {} (max_rel {}, max_ulp {}, {}/{} values differ)",
+        v.text(),
+        crate::report::sci(d.max_rel),
+        crate::report::ulp(d.max_ulp),
+        d.n_differ,
+        d.n_values
+    );
+    let (ta, tb) = (a.join("run").join("zure.trace"), b.join("run").join("zure.trace"));
+    let rank = cfg.locate.rank;
+    match ma.from {
+        None => {
+            let (k, div, recs) = trace::digest_scan(&ta, &tb, rank)?;
+            match k {
+                Some(k) => {
+                    if let Some(at) = trace::describe(&ta, &tb, rank, k)? {
+                        let file = ma.units.iter().find(|u| u.name == at.unit).map(|u| format!("{}, ", u.file)).unwrap_or_default();
+                        let _ = writeln!(s, "→ first difference: record {k}: {file}subroutine {} (call #{}, {})", at.unit, at.call, at.at);
+                        if !at.vars.is_empty() {
+                            let _ = writeln!(s, "  variables: {}", at.vars.join(", "));
+                        }
+                    }
+                    let _ = writeln!(
+                        s,
+                        "for values, record again on both machines with --from {k} and diff those records"
+                    );
+                }
+                None => {
+                    let _ = writeln!(s, "traces identical ({recs} records)");
+                }
+            }
+            if let Some(d) = div {
+                let _ = writeln!(s, "control flow: {d}");
+            }
+        }
+        Some(_) => {
+            let units: HashMap<String, UnitInfo> = ma.units.iter().map(|u| (u.name.clone(), u.clone())).collect();
+            let r = trace::compare(&ta, &tb, rank, &units, cfg.locate.ulp_tol, &tol)?;
+            s += &crate::report::trace_text(&r);
+        }
+    }
+    Ok((s, v == Verdict::Zure))
 }
 
 #[cfg(test)]

@@ -48,10 +48,11 @@ fn corpus_instrumented() {
     };
     let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
     let sets: [&[&str]; 3] = [&["-O0"], &["-O2", "-fno-automatic", "-fopenmp"], &["-O1", "-fdefault-integer-8"]];
-    // (file, required: an old compiler may lack the features of optional ones)
-    for (f, required) in [("legacy.f", true), ("modern.f90", true), ("submodule.f90", false)] {
+    // (file, required: an old compiler may lack the features of optional ones, unit for loop probes)
+    for (f, required, probe) in [("legacy.f", true, "TOTAL"), ("modern.f90", true, "SCALE_ALL"), ("submodule.f90", false, "RELAX")] {
         let src = corpus.join(f);
-        let text = sh(zure().arg("instrument").arg(&src).arg("--width").arg("72"));
+        let text = sh(zure().arg("instrument").arg(&src).arg("--width").arg("72").arg("--probe").arg(probe));
+        assert!(text.contains(&format!("ZZRTB('{probe}@")), "{f}: no loop probe");
         for (k, flags) in sets.iter().enumerate() {
             let d = tmp(&format!("{f}_{k}"));
             let ok = Command::new(&fc).args(*flags).arg("-c").arg(&src).current_dir(&d).output().is_ok_and(|o| o.status.success());
@@ -93,5 +94,42 @@ fn examples_locate() {
         copy_dir(&ex.join(name), &d);
         let out = sh(zure().args(["locate", build]).current_dir(&d));
         assert!(out.contains(want), "{name}: expected {want} in\n{out}");
+        if name == "legacy" {
+            assert!(out.contains("→ loop: flux.f, subroutine CALC_FLUX (call #3, after loop at line 4)"), "{out}");
+            assert!(out.contains("✓ fix: add ") && out.contains(" to flux.f → ✓"), "{out}");
+        }
     }
+}
+
+/// `zure record` twice, then `zure diff` (digest, then full values from the reported record).
+#[test]
+fn record_diff() {
+    if fc().as_deref() != Some("gfortran") {
+        eprintln!("skipped: examples need gfortran");
+        return;
+    }
+    let d = tmp("record");
+    copy_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/legacy"), &d);
+    let rec = |build: &str, out: &str, from: Option<&str>| {
+        let mut c = zure();
+        c.args(["record", build, "-o", out]).current_dir(&d);
+        if let Some(k) = from {
+            c.args(["--from", k]);
+        }
+        sh(&mut c);
+    };
+    let diff = |a: &str, b: &str| {
+        let o = zure().args(["diff", a, b]).current_dir(&d).output().unwrap();
+        assert_eq!(o.status.code(), Some(1), "drift expected");
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
+    rec("gfortran -O0", "a", None);
+    rec("gfortran -O3fm", "b", None);
+    let out = diff("a", "b");
+    assert!(out.contains("subroutine CALC_FLUX (call #3, exit)"), "{out}");
+    let k = out.split("--from ").nth(1).and_then(|r| r.split_whitespace().next()).expect(&out).to_string();
+    rec("gfortran -O0", "a2", Some(&k));
+    rec("gfortran -O3fm", "b2", Some(&k));
+    let out = diff("a2", "b2");
+    assert!(out.contains("→ first zure: flux.f, subroutine CALC_FLUX (call #3, exit)"), "{out}");
 }

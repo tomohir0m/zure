@@ -4,7 +4,7 @@
 
 [English](README.md)
 
-同じFortranプログラムを複数のコンパイラ・最適化オプションでビルド・実行し、数値結果のズレを検出して、どのファイル・どのサブルーチンの何回目の呼び出しでズレ始めたかまで特定するTUIツールです。
+同じFortranプログラムを複数のコンパイラ・最適化オプションでビルド・実行し、数値結果のズレを検出して、どのファイル・どのサブルーチンの何回目の呼び出しの、どのループでズレ始めたかまで特定し、ズレを消すコンパイラフラグを検証するTUIツールです。
 
 ![zure TUI](docs/tui.svg)
 
@@ -18,6 +18,9 @@
 - 原因特定（`locate`）
   1. ファイル探索：基準／対象フラグのオブジェクトを混ぜてリンクし、デルタデバッグ（ddmin）でズレを生むソースの最小集合を求めます
   2. サブルーチン追跡：ソースを自動計装し、引数・COMMON・モジュール変数・ホスト変数を入口・出口で記録し、最初にズレた呼び出しを特定します
+  3. ループ探索：そのサブルーチンの最上位のループの直後でも記録し、ズレが現れるループを特定します
+  4. 対処フラグの検証：原因ファイルを候補フラグ（`-ffp-contract=off`・`-fno-associative-math`・`-fp-model=precise` など）付きで作り直し、ズレを消す最小のフラグの組を示します
+- 別マシン間の比較：各マシンで `zure record`、どこかで `zure diff`（旧システムと新システムの比較や、長時間のバッチジョブ向け）
 - 固定形式 FORTRAN 77（COMMON、INCLUDE、暗黙の型、文関数、ENTRY、ラベル付き RETURN/END）から現代の Fortran（モジュール、派生型、`allocatable`/`pointer`/`optional`、`contains`）まで対応しています。`#ifdef` を含む `.F`/`.F90` は、ビルドごとのフラグで先に前処理します（モジュールの依存順や型情報の解析も前処理後のソースで行います）。`;` で区切った複文や、ビルドフラグで指定した広い固定形式（`-ffixed-line-length-N`・`-132`・`-extend-source [N]`・`-Mextend`）も扱えます
 - OpenMP（マスタースレッドのみ記録）、MPI（ランクごとに別ファイル）でも動作します
 - コンパイル結果は内容ハッシュでキャッシュし、依存のないファイルは並列にコンパイルします
@@ -36,6 +39,8 @@ zure                # TUI（r: 実行, l: 原因特定, p: レポート, q: 終�
 zure run            # 表を出力（ZURE があれば終了コード 1）
 zure locate "gfortran -O3fm"
 zure report         # zure-report.md を出力
+zure record "ifort -O2" -o rec_old   # 計装して実行し、出力とトレースを rec_old/ に保存
+zure diff rec_old rec_new            # 2つの記録を比較（ZURE なら終了コード 1）
 ```
 
 ```
@@ -64,8 +69,28 @@ files: flux.f
   origin: inside CALC_FLUX (between entry and return)
 → first beyond tolerance: flux.f, subroutine CALC_FLUX (call #42, exit)
   ...
-hint: FMA contraction changes rounding; try -ffp-contract=off for CALC_FLUX
+→ loop: flux.f, subroutine CALC_FLUX (call #3, after loop at line 4)
+  variable: COMMON /WORK/ G(2)
+  ...
+✓ fix: add -ffp-contract=off -fno-associative-math to flux.f → ✓ identical
 ```
+
+### 別マシン間の比較
+
+ビルドを同じ場所で動かせない場合（新しいシステム、別の場所にあるコンパイラ、バッチジョブ）は、各マシンで記録して比較します。
+
+```sh
+# マシン A と B で（ソースと zure.toml は同じもの）
+zure record "ifort -O2" -o rec_a
+zure record "ifx -O2"   -o rec_b
+# rec_a/ と rec_b/ を1か所に集めて
+zure diff rec_a rec_b
+→ first difference: record 1234: flux.f, subroutine CALC_FLUX (call #3, exit)
+  variables: COMMON /STATE/ F
+for values, record again on both machines with --from 1234 and diff those records
+```
+
+最初の `diff` はダイジェストを比べ、ズレた呼び出しと変数を示します。`--from` を付けて記録し直すと値まで分かります。記録には `manifest.json` と `run/`（出力とトレース）があれば足ります。`build/` は `diff` には不要です。
 
 ## 設定
 
@@ -134,6 +159,9 @@ assumed_size = 1                     # 大きさ引継ぎ配列 (*) から記録
 rank = 0                             # 比較する MPI ランク
 units = []                           # 計装するサブルーチン名（glob）
 skip_files = false
+loops = true                         # 原因サブルーチン内のループを探す
+fix = true                           # 原因ファイルで対処フラグを検証する
+fix_flags = []                       # 試すフラグ（省略時はコンパイラごとの既定）
 ```
 
 ## 判定
@@ -166,6 +194,8 @@ skip_files = false
   - 入口の差は、同じ呼び出しの出口（とその間の記録すべて）が一致すれば無視します。その値は使われていない（出力専用の引数や未初期化の作業配列）と判断できるためです
 - 最初のビット差と、許容誤差を初めて超えた地点の両方を表示します
 - 計装でズレが消えた場合（最適化が変わるハイゼンバグ）は、原因ファイルを計装せず周辺だけを計装して再試行し、その呼び出し境界でズレを示します
+- ループ探索：サブルーチンの内部でズレた場合、その最上位の `DO` ループ（ブロック `DO`・ラベル付き `DO`・終端の共有・`!$omp end parallel do` の後）の直後に記録を追加します。記録するのはサブルーチンの変数と、ループ内で代入されるローカル変数です。記録はループの外に置くので、ループのベクトル化は保たれます
+- 対処フラグの検証：原因ファイル（または原因サブルーチンのファイル）だけを「対象のフラグ＋候補フラグ」で作り直し、ほかはそのままで実行して判定します。単独で効くフラグがなければ全部をまとめて試し、ddmin で効く最小の組に絞ります。`project.build` を使う場合はビルド全体にフラグを足します。候補は gfortran が `-ffp-contract=off`・`-fno-tree-vectorize`（fast-math 時は `-fno-associative-math`・`-fno-reciprocal-math`・`-fno-fast-math` も）、flang が `-ffp-contract=off`、ifx/ifort が `-fp-model=precise`・`-no-fma`・`-no-vec`、nvfortran が `-Mnofma`・`-Kieee`・`-Mnovect` です
 
 計装後のソースは `zure instrument <file>` で確認できます。作業ファイルとコンパイルキャッシュは `.zure/` に置かれます。
 
@@ -178,6 +208,8 @@ skip_files = false
 - 文字型・手続きポインタ・`CLASS(*)` は記録しません
 - 分離モジュール手続きのうち `MODULE PROCEDURE` 形式の本体は計装しません
 - 入口で異なる入力引数がその後読まれる場合は、未初期化メモリであっても入口のズレとして報告します
+- `BLOCK` / `ASSOCIATE` / `SELECT` の中、OpenMP の並列領域（`parallel do` の結合形を除く）のループと、OpenACC を使うユニットはループ探索の対象外です。`#ifdef` を含むファイルの行番号は前処理後のソースの行です
+- `zure diff` は、同じソースで、バイト順の同じマシン同士の記録が対象です
 
 ## デモ
 
