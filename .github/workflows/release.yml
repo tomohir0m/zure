@@ -1,0 +1,62 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y gfortran
+      - run: cargo test --locked
+
+  build:
+    needs: test
+    strategy:
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest, name: x86_64-linux-musl }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm, name: aarch64-linux-musl }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest, name: x86_64-windows }
+          - { target: aarch64-apple-darwin, os: macos-latest, name: aarch64-macos }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - if: contains(matrix.target, 'musl')
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: rustup target add ${{ matrix.target }}
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Package
+        run: |
+          n=zure-${GITHUB_REF_NAME}-${{ matrix.name }}
+          mkdir $n
+          cp target/${{ matrix.target }}/release/zure* $n/ 2>/dev/null || true
+          rm -f $n/*.d $n/*.pdb
+          cp README.md README.ja.md LICENSE $n/
+          if [[ "${{ runner.os }}" == Windows ]]; then 7z a $n.zip $n; else tar czf $n.tar.gz $n; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: |
+            zure-*.tar.gz
+            zure-*.zip
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - run: sha256sum zure-* > SHA256SUMS
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" zure-* SHA256SUMS --repo "$GITHUB_REPOSITORY" --draft --title "$GITHUB_REF_NAME"
