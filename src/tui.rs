@@ -22,6 +22,8 @@ struct BRow {
     result: Option<BuildResult>,
     /// result is from the previous run
     stale: bool,
+    /// why the last run left no result
+    note: Option<String>,
 }
 
 /// Scrollable panes, in Tab order.
@@ -73,7 +75,7 @@ impl App {
             .map(|i| {
                 let label = cfg.label(i);
                 let result = prev.as_ref().and_then(|p| p.builds.iter().find(|b| b.label == label).cloned());
-                BRow { label, status: String::new(), result, stale: false }
+                BRow { label, status: String::new(), result, stale: false, note: None }
             })
             .collect();
         let mut state = TableState::default();
@@ -130,6 +132,7 @@ impl App {
         for r in &mut self.rows {
             r.status = "queued".into();
             r.stale = r.result.is_some();
+            r.note = None;
         }
         self.log("run: start".into());
         let (cfg, sink) = (self.cfg.clone(), self.sink.clone());
@@ -189,6 +192,7 @@ impl App {
                         r.status.clear();
                         r.result = Some(b);
                         r.stale = false;
+                        r.note = None;
                     }
                 }
                 Ev::Noise(n) => self.noise = n,
@@ -197,15 +201,17 @@ impl App {
                     self.locates.insert(rep.target.clone(), rep);
                 }
                 Ev::Done(err) => {
-                    if let Some(e) = err {
+                    let what = self.busy.take().unwrap_or_default();
+                    if let Some(e) = &err {
                         self.log(format!("error: {e}"));
                     }
-                    let what = self.busy.take().unwrap_or_default();
                     self.log(format!("{what}: done"));
+                    let run = what == "run";
                     for r in &mut self.rows {
-                        if r.result.is_some() || r.status == "locating" {
-                            r.status.clear();
+                        if run && err.is_some() && (r.result.is_none() || r.stale) {
+                            r.note = Some("not compared: the run stopped (see log)".into());
                         }
+                        r.status.clear();
                     }
                     if self.rows.iter().any(|r| r.stale) {
                         self.log("grey rows: results from the previous run".into());
@@ -313,6 +319,8 @@ impl App {
                 };
                 let st = if r.status.is_empty() || r.status == "done" {
                     String::new()
+                } else if r.status == "failed" {
+                    r.status.clone()
                 } else {
                     format!("{} {}", SPIN[self.tick % 4], r.status)
                 };
@@ -359,8 +367,11 @@ impl App {
         let r = &self.rows[self.sel()];
         let mut lines: Vec<Line<'static>> = Vec::new();
         match &r.result {
-            None => lines.push(Line::raw("no result")),
+            None => lines.push(Line::raw(r.note.clone().unwrap_or_else(|| "no result".into()))),
             Some(b) => {
+                if let Some(n) = &r.note {
+                    lines.push(Line::raw(n.clone()).fg(Color::Yellow));
+                }
                 if r.stale {
                     lines.push(Line::raw("previous run").fg(Color::DarkGray));
                 }

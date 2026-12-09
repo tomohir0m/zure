@@ -276,7 +276,15 @@ pub fn run_all(cfg: &Config, sink: &Sink) -> Result<Results> {
 
     let base = match &outs[bi] {
         Ok(o) => o,
-        Err(e) => bail!("baseline {} failed: {e:#}", cfg.label(bi)),
+        Err(e) => {
+            // failed builds still show their error
+            for (i, o) in outs.iter().enumerate() {
+                if let Err(x) = o {
+                    sink(Ev::Result(BuildResult { label: cfg.label(i), verdict: Verdict::Failed, diff: None, error: Some(format!("{x:#}")), seconds: 0.0 }));
+                }
+            }
+            bail!("baseline {} failed: {e:#}", cfg.label(bi))
+        }
     };
     let others: Vec<RunData> = cfg
         .noise
