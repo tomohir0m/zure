@@ -63,20 +63,23 @@ pub fn hit_text(h: &Hit) -> String {
     )
 }
 
-/// Log-scale sparkline of the growth; `·` where nothing differs, `×` where a value is NaN or Inf
-/// on one side.
+/// Levels of the sparkline, 1e-16 to 1 in equal steps of the log scale.
+pub const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+
+/// Sparkline of the running maximum of the growth on a fixed log scale, 1e-16 (▁) to 1 (█),
+/// so routines without a difference between others do not break it up and the height is
+/// comparable between runs; `×` from where a value is NaN or Inf on one side.
 pub fn sparkline(g: &Growth) -> String {
-    const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
-    let logs: Vec<f64> = g.rel.iter().filter(|v| **v > 0.0 && v.is_finite()).map(|v| v.log10()).collect();
-    let hi = logs.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-    // at least three decades high, so small wobbles stay small
-    let lo = logs.iter().cloned().fold(f64::INFINITY, f64::min).min(hi - 3.0);
+    let mut m = 0.0f64;
     g.rel
         .iter()
-        .map(|v| match *v {
-            x if x <= 0.0 => '·',
-            x if !x.is_finite() => '×',
-            x => BARS[(((x.log10() - lo) / (hi - lo)) * 7.0).round().clamp(0.0, 7.0) as usize],
+        .map(|v| {
+            m = m.max(*v);
+            match m {
+                x if !x.is_finite() => '×',
+                x if x <= 0.0 => '·',
+                x => BARS[((x.log10() + 16.0) / 16.0 * 7.0).round().clamp(0.0, 7.0) as usize],
+            }
         })
         .collect()
 }
@@ -88,12 +91,17 @@ fn decades(d: f64) -> String {
     }
 }
 
+/// Two lines: the sparkline with the first and the largest difference, then the shape. None
+/// for fewer than three spans: nothing to see.
 fn growth_text(g: &Growth) -> Option<String> {
+    if g.rel.len() < 3 {
+        return None;
+    }
     let nz = || g.rel.iter().cloned().filter(|v| *v > 0.0 && v.is_finite());
     let what = match g.shape.as_ref()? {
         Shape::Flat => "stays near the first difference".to_string(),
-        Shape::Steady { decades: d } => format!("grows steadily over {}: rounding amplified (chaotic or ill-conditioned)", decades(*d)),
-        Shape::Jump { decades: d, record } => format!("jumps by {} around record {record}: a branch taken differently or a bug", decades(*d)),
+        Shape::Steady { decades: d } => format!("grows steadily over {} (rounding amplified: chaotic or ill-conditioned)", decades(*d)),
+        Shape::Jump { decades: d, record } => format!("jumps by {} around record {record} (a branch taken differently or a bug)", decades(*d)),
         Shape::NonFinite { record } => format!("a value becomes NaN or Inf on one side around record {record}"),
     };
     // both ends on the same scale as the sparkline
@@ -101,11 +109,12 @@ fn growth_text(g: &Growth) -> Option<String> {
         Some(f) => {
             // a span with NaN or Inf may also hold the first finite difference
             let peak = if g.rel.iter().any(|v| v.is_infinite()) { "inf".into() } else { sci(nz().fold(f, f64::max)) };
-            format!("  rel {} → {peak},", sci(f))
+            format!("  rel {} → {peak}", sci(f))
         }
-        None => ",".into(),
+        None => String::new(),
     };
-    Some(format!("growth: {}{range} records {}–{}\n  {what}", sparkline(g), g.from, g.to))
+    Some(format!("growth: {}{range}
+  records {}–{}: {what}", sparkline(g), g.from, g.to))
 }
 
 /// `growth`: show how the difference grows (not for identical outputs, where differences in
@@ -312,14 +321,21 @@ mod tests {
     #[test]
     fn growth_sparkline() {
         let g = |rel: Vec<f64>| Growth { from: 1, to: rel.len() as u64, rel, first: 0.0, shape: None };
-        assert_eq!(sparkline(&g(vec![0.0, 1e-16, 1e-15, 1e-12])), "·▁▃█");
-        assert_eq!(sparkline(&g(vec![1e-16, 2e-16])), "▇█");
-        assert_eq!(sparkline(&g(vec![1e-15, f64::INFINITY])), "█×");
+        // fixed scale, running maximum
+        assert_eq!(sparkline(&g(vec![0.0, 1e-16, 1e-15, 1e-12, 0.0, 1e-14])), "·▁▁▃▃▃");
+        assert_eq!(sparkline(&g(vec![1e-16, 2e-16])), "▁▁");
+        assert_eq!(sparkline(&g(vec![1e-3, 1.0, 50.0])), "▇██");
+        assert_eq!(sparkline(&g(vec![1e-15, f64::INFINITY, 1e-15])), "▁××");
         assert_eq!(decades(1.2), "1 decade");
-        let t = growth_text(&Growth { from: 2, to: 4, rel: vec![f64::INFINITY], first: 0.0, shape: Some(Shape::NonFinite { record: 2 }) }).unwrap();
-        assert!(t.starts_with("growth: ×, records 2–4"), "{t}");
+        let nf = |rel: Vec<f64>, first: f64| Growth { from: 2, to: 6, rel, first, shape: Some(Shape::NonFinite { record: 2 }) };
+        let t = growth_text(&nf(vec![f64::INFINITY; 3], 0.0)).unwrap();
+        assert_eq!(t, "growth: ×××
+  records 2–6: a value becomes NaN or Inf on one side around record 2");
+        // too few spans
+        assert!(growth_text(&nf(vec![f64::INFINITY; 2], 0.0)).is_none());
         // the first finite difference and the NaN in one span
-        let t = growth_text(&Growth { from: 2, to: 4, rel: vec![f64::INFINITY], first: 8.9e-16, shape: Some(Shape::NonFinite { record: 2 }) }).unwrap();
-        assert!(t.contains("rel 8.9e-16 → inf,"), "{t}");
+        let t = growth_text(&nf(vec![f64::INFINITY; 3], 8.9e-16)).unwrap();
+        assert!(t.starts_with("growth: ×××  rel 8.9e-16 → inf
+"), "{t}");
     }
 }

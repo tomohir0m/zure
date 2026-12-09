@@ -101,7 +101,7 @@ impl App {
     }
 
     fn log(&mut self, s: String) {
-        for l in s.lines() {
+        for l in crate::build::plain(&s).lines() {
             self.logs.push(l.to_string());
         }
         let n = self.logs.len();
@@ -411,6 +411,9 @@ impl App {
             Some(l) => report::locate_text(l)
                 .lines()
                 .map(|s| {
+                    if let Some(rest) = s.strip_prefix("growth: ") {
+                        return growth_line(rest);
+                    }
                     let line = Line::raw(s.to_string());
                     if s.starts_with('→') {
                         line.fg(Color::Red).bold()
@@ -424,6 +427,24 @@ impl App {
             None => vec![Line::raw("press l to locate the origin of the zure").fg(Color::DarkGray)],
         }
     }
+}
+
+/// The growth sparkline colored by height: small differences green, large ones and NaN/Inf red.
+fn growth_line(rest: &str) -> Line<'static> {
+    let n = rest.find(' ').unwrap_or(rest.len());
+    let mut spans = vec![Span::raw("growth: ")];
+    for c in rest[..n].chars() {
+        let color = match report::BARS.iter().position(|b| *b == c) {
+            Some(0..=1) => Color::Green,
+            Some(2..=4) => Color::Yellow,
+            Some(_) => Color::Red,
+            None if c == '×' => Color::Red,
+            None => Color::DarkGray,
+        };
+        spans.push(Span::raw(c.to_string()).fg(color));
+    }
+    spans.push(Span::raw(rest[n..].to_string()).fg(Color::DarkGray));
+    Line::from(spans)
 }
 
 pub fn run(cfg: Config) -> Result<()> {
@@ -575,5 +596,18 @@ mod snapshot {
         let out = std::env::var("ZURE_SNAP_OUT").unwrap_or_else(|_| "docs/tui.svg".into());
         std::fs::create_dir_all(Path::new(&out).parent().unwrap()).unwrap();
         std::fs::write(out, s).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn growth_colors() {
+        let l = growth_line("▁▄█×  rel 1.0e-16 → inf");
+        let c: Vec<_> = l.spans.iter().map(|s| s.style.fg).collect();
+        assert_eq!(c[1..], [Some(Color::Green), Some(Color::Yellow), Some(Color::Red), Some(Color::Red), Some(Color::DarkGray)]);
+        assert_eq!(l.spans[5].content, "  rel 1.0e-16 → inf");
     }
 }
