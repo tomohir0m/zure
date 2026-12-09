@@ -192,7 +192,7 @@ How values are compared, in outputs and in traces:
   - No `USE` or extra files: the code connects through `COMMON` and external subroutines. The runtime is appended to an instrumented file (it uses F2008 intrinsics such as `STORAGE_SIZE`, `TRANSFER` and `NEWUNIT=`)
   - Names are `ZZRT*` and the unit number comes from `NEWUNIT=` (LFortran: the first free unit from 987654). Traced builds drop `-std=` / `-pedantic` / `-Werror`
 - What is recorded
-  - Real, integer, complex and logical arguments (`intent(out)` at exit only), COMMON variables, function results
+  - Real, integer, complex and logical arguments (`intent(out)` at exit only, as are dummies whose first use is an unconditional assignment of the whole variable), COMMON variables, function results
   - Module variables in use (`USE`/`ONLY`/renames resolved), host variables referenced by internal procedures
   - `PRIVATE` module variables and components only inside their module; names shadowed by `BLOCK` / `ASSOCIATE` / `SELECT TYPE` are skipped at a `RETURN` inside them
   - Derived types expanded into numeric components (including `EXTENDS`, two levels deep)
@@ -202,11 +202,11 @@ How values are compared, in outputs and in traces:
 - The first drifting record is reported
   - Drift at exit: the cause is inside that subroutine
   - Drift at entry: the cause is a value computed earlier by the caller
-  - A difference at entry is ignored if the same call's exit (and every record in between) matches: the value was not used (output-only argument, uninitialized work array)
+  - A difference at entry in a variable is ignored if that variable matches at the same call's exit: the value was not used (output-only argument, uninitialized work array)
 - Both the first bit difference and the first point beyond tolerance are shown
 - If instrumentation makes the drift vanish (a heisenbug from changed optimization), zure retries with the culprit files left uninstrumented and shows the drift at the calls into them
 - Loop search: when the drift arises inside a subroutine, a record is added after each top-level `DO` loop of it (block and labeled `DO`, shared terminators, after `!$omp end parallel do`), with the subroutine's variables and the locals assigned in its loops, plus one at entry. Only the culprit call is recorded in full; the loop reported is the first after which a differing value has changed, so unused inputs and uninitialized work arrays are not reported. Records sit outside loops, so loop vectorization is kept
-- Fix verification: the culprit files (or the culprit subroutine's file) are rebuilt with the target flags plus each candidate flag, the rest unchanged, and the program is run and judged. If no single flag works, all together are tried and reduced to the smallest working set by ddmin. With `project.build`, flags are added to the whole build. Candidates: gfortran `-ffp-contract=off`, `-fno-tree-vectorize` (and `-fno-associative-math`, `-fno-reciprocal-math`, `-fno-fast-math` with fast-math); flang `-ffp-contract=off`; ifx/ifort `-fp-model=precise`, `-no-fma`, `-no-vec`; nvfortran `-Mnofma`, `-Kieee`, `-Mnovect`; LFortran `--no-fast-math` (with `--fast`)
+- Fix verification: the culprit files (or the culprit subroutine's file) are rebuilt with the target flags plus each candidate flag, the rest unchanged, and the program is run and judged. If no single flag works, all together are tried and reduced to the smallest working set by ddmin. If they do not help (several files drift together, or the caller is the cause) or the culprit file is unknown, the flags are tried on the whole build. With `project.build`, flags are added to the whole build. Candidates: gfortran `-ffp-contract=off`, `-fno-tree-vectorize` (and `-fno-associative-math`, `-fno-reciprocal-math`, `-fno-fast-math` with fast-math); flang `-ffp-contract=off`; ifx/ifort `-fp-model=precise`, `-no-fma`, `-no-vec`; nvfortran `-Mnofma`, `-Kieee`, `-Mnovect`; LFortran `--no-fast-math` (with `--fast`)
 
 The instrumented source can be inspected with `zure instrument <file>`. Work files and the compile cache live in `.zure/`.
 
@@ -229,7 +229,7 @@ zure does not depend on which intrinsic procedures or IEEE modules a program use
 - Inside OpenMP parallel regions, only the master thread's calls are recorded
 - Character, procedure pointers and `CLASS(*)` are not recorded
 - `MODULE PROCEDURE` bodies of separate module procedures are not instrumented
-- An input argument that differs at entry and is then read is reported at entry, even when it is uninitialized memory
+- An input argument that differs at entry and is then read is reported at entry, even when it is uninitialized memory; so is one whose call never reaches its exit in the trace (control flow diverges first)
 - Loops inside `BLOCK` / `ASSOCIATE` / `SELECT`, OpenMP parallel regions (other than combined `parallel do`) and units using OpenACC are not searched; line numbers refer to the preprocessed source for files with `#ifdef`
 - `zure diff` needs records of the same sources on machines with the same byte order
 

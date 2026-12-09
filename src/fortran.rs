@@ -2122,7 +2122,8 @@ pub fn instrument(
         let (mut ev, xv) = traced(u, &u.args, &res, &all, globals, &ex, &unit_names);
         let exit_at = u.contains.unwrap_or(end);
         let entry_at = u.first_exec.unwrap_or(exit_at);
-        let outs = set_before_use(&u.args, stmts, entry_at, exit_at);
+        // internal procedures may read dummies by host association: keep them all
+        let outs = if u.contains.is_none() { set_before_use(&u.args, stmts, entry_at, exit_at) } else { HashSet::new() };
         ev.retain(|t| !outs.contains(&t.root));
         let multi = !u.entries.is_empty();
         let entry_tv: Vec<(Vec<TVar>, Vec<TVar>)> =

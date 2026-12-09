@@ -495,6 +495,12 @@ struct Held {
     vars: Vec<(String, Option<Hit>, Option<Hit>)>,
 }
 
+/// Whether a first difference / first significant one is already settled before `held`.
+fn settled(res: &TraceResult, held: &[Held]) -> (bool, bool) {
+    let closed = || held.iter().filter(|h| h.open.is_none()).flat_map(|h| h.vars.iter());
+    (res.first_diff.is_some() || closed().any(|v| v.1.is_some()), res.first_significant.is_some() || closed().any(|v| v.2.is_some()))
+}
+
 /// Pass 2: compare full values (records written in full mode).
 pub fn compare(
     base: &Path,
@@ -511,8 +517,8 @@ pub fn compare(
     let mut stack: Vec<(String, u64)> = Vec::new();
     // differing records in order; an entry stays open (Some(depth)) until its exit
     let mut pend: Vec<Held> = Vec::new();
-    fn commit(res: &mut TraceResult, pend: &mut Vec<Held>) {
-        for h in pend.drain(..) {
+    fn commit(res: &mut TraceResult, held: impl Iterator<Item = Held>) {
+        for h in held {
             for (_, f, s) in h.vars {
                 if res.first_diff.is_none() {
                     res.first_diff = f;
@@ -656,6 +662,17 @@ pub fn compare(
                             }
                         }
                     }
+                    // an earlier settled hit wins anyway
+                    let (ef, es) = settled(&res, &pend[..k]);
+                    let h = &mut pend[k];
+                    for v in &mut h.vars {
+                        if ef {
+                            v.1 = None;
+                        }
+                        if es {
+                            v.2 = None;
+                        }
+                    }
                     h.vars.retain(|v| v.1.is_some() || v.2.is_some());
                     if h.vars.is_empty() {
                         pend.remove(k);
@@ -663,17 +680,26 @@ pub fn compare(
                 }
             }
             if !cand.is_empty() {
-                let vars = cand
+                let entry = a.tag == 'E';
+                let (ef, es) = if entry { (false, false) } else { settled(&res, &pend) };
+                let vars: Vec<(String, Option<Hit>, Option<Hit>)> = cand
                     .iter()
-                    .map(|&(vi, f, s)| (a.vars[vi].label.clone(), f.map(|(i, n)| mk((vi, i, n), &stack)), s.map(|(i, n)| mk((vi, i, n), &stack))))
+                    .filter(|q| (q.1.is_some() && !ef) || (q.2.is_some() && !es))
+                    .map(|&(vi, f, s)| {
+                        let f = f.filter(|_| !ef).map(|(i, n)| mk((vi, i, n), &stack));
+                        let s = s.filter(|_| !es).map(|(i, n)| mk((vi, i, n), &stack));
+                        (a.vars[vi].label.clone(), f, s)
+                    })
                     .collect();
                 // entries are held until the matching exit (see digest_scan)
-                pend.push(Held { open: (a.tag == 'E').then_some(stack.len()), vars });
+                if !vars.is_empty() {
+                    pend.push(Held { open: entry.then_some(stack.len()), vars });
+                }
             }
-            // a significant difference stands once no entry before it is open
-            let sig = pend.iter().any(|h| h.vars.iter().any(|v| v.2.is_some()));
-            if sig && pend.iter().all(|h| h.open.is_none()) {
-                commit(&mut res, &mut pend);
+            // hits before the first open entry are final
+            let k = pend.iter().position(|h| h.open.is_some()).unwrap_or(pend.len());
+            commit(&mut res, pend.drain(..k));
+            if res.first_significant.is_some() {
                 break;
             }
         }
@@ -683,7 +709,7 @@ pub fn compare(
             stack.pop();
         }
     }
-    commit(&mut res, &mut pend);
+    commit(&mut res, pend.into_iter());
     res.truncated = ra.limited || rb.limited;
     Ok(res)
 }
@@ -801,6 +827,32 @@ mod tests {
         mk("b", 0.0, 2.5);
         let h = compare(&pa, &pb, 0, &HashMap::new(), 0, &tol).unwrap().first_significant.unwrap();
         assert_eq!((h.at.as_str(), h.var.as_str()), ("exit", "arg M"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn open_entry_holds_later_hits() {
+        let dir = std::env::temp_dir().join(format!("zure_tr6_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // DRV gets garbage W (unused); inside it K drifts by 1 ULP, then by much
+        let mk = |p: &str, w: f64, k1: f64, k2: f64| {
+            let mut b = Vec::new();
+            ev(&mut b, 2, b'E', "DRV", &[("W", 1, &[w])]);
+            for k in [k1, k1, k2] {
+                ev(&mut b, 2, b'E', "K", &[("Y", 1, &[1.0])]);
+                ev(&mut b, 2, b'X', "K", &[("Y", 1, &[k])]);
+            }
+            ev(&mut b, 2, b'X', "DRV", &[("W", 1, &[0.0])]);
+            std::fs::write(dir.join(p), b).unwrap();
+        };
+        let tol = Tol { abs: 0.0, rel: 1e-10, ulp: 0, f32: false, auto_abs: false };
+        let (pa, pb) = (dir.join("a"), dir.join("b"));
+        mk("a", 7.0, 2.0, 3.0);
+        mk("b", -3.0, f64::from_bits(2.0f64.to_bits() + 1), 3.5);
+        let r = compare(&pa, &pb, 0, &HashMap::new(), 0, &tol).unwrap();
+        let (f, s) = (r.first_diff.unwrap(), r.first_significant.unwrap());
+        assert_eq!((f.unit.as_str(), f.record, f.var.as_str()), ("K", 3, "arg Y"));
+        assert_eq!((s.unit.as_str(), s.record), ("K", 7));
         std::fs::remove_dir_all(&dir).ok();
     }
 

@@ -729,7 +729,8 @@ pub fn locate(cfg: &Config, target: &str, sink: &Sink) -> Result<LocateReport> {
     log("stage 2: subroutine trace".into());
     let culprit: Vec<bool> = cx.files.iter().map(|s| rep.files.contains(&rel(cfg, s))).collect();
     let mixed = same && !cx.external() && !rep.files.is_empty();
-    let run_stage = |instr: &[bool], tag: &str| -> Result<(TraceResult, RunData, usize)> {
+    // None: nothing could be instrumented (why)
+    let run_stage = |instr: &[bool], tag: &str| -> Result<std::result::Result<(TraceResult, RunData, usize), String>> {
         let d = ldir.join(tag);
         let bflags: Vec<Vec<String>> = vec![bb.flags.clone(); n];
         let base = traced_exe(&cx, bb, instr, &bflags, &bb.flags, &d.join("bexe"), None)?;
@@ -742,36 +743,54 @@ pub fn locate(cfg: &Config, target: &str, sink: &Sink) -> Result<LocateReport> {
         let tgt = traced_exe(&cx, tb, instr, &tflags, lf, &d.join("texe"), None)?;
         let units: HashMap<String, UnitInfo> = base.units.iter().map(|u| (u.name.clone(), u.clone())).collect();
         let nu = units.len();
+        if nu == 0 {
+            let which: Vec<String> = (0..n).filter(|&i| instr[i]).map(|i| rel(cfg, &cx.files[i])).collect();
+            return Ok(Err(format!(
+                "no subroutine or function instrumented in {}: only non-PURE procedures are traced, not the main program",
+                which.join(", ")
+            )));
+        }
         let (tr, tdata) = trace_pair(&cx, (&base.exe, bb), (&tgt.exe, tb), &d, &units, sink)?;
-        Ok((tr, tdata, nu))
+        Ok(Ok((tr, tdata, nu)))
     };
     let instr: Vec<bool> = (0..n).map(|i| rep.files.is_empty() || culprit[i]).collect();
-    let (mut tr, tdata, nu) = run_stage(&instr, "trace")?;
-    log(format!("instrumented {nu} units"));
+    let mut tr = TraceResult::default();
     let mut boundary = false;
-    if verdict == Verdict::Zure && !is_zure(&tdata) {
-        let others: Vec<bool> = culprit.iter().map(|c| !c).collect();
-        if mixed && others.iter().any(|&x| x) {
-            log("zure vanished under instrumentation; retrying with culprit files untouched".into());
-            let (tr2, tdata2, _) = run_stage(&others, "trace_boundary")?;
-            if is_zure(&tdata2) {
-                tr = tr2;
-                boundary = true;
-                rep.trace_note = Some(format!(
-                    "instrumentation hid the zure; {} left uninstrumented, difference shown at the calls into it",
-                    rep.files.join(", ")
-                ));
-            } else {
-                rep.trace_note = Some("instrumentation changed optimization; zure did not reproduce in traced builds".into());
-            }
-        } else {
-            rep.trace_note = Some("instrumentation changed optimization; zure did not reproduce in traced build".into());
+    let traced = match run_stage(&instr, "trace")? {
+        Err(why) => {
+            log(why.clone());
+            rep.trace_note = Some(why);
+            false
         }
-    }
-    if tr.first_diff.is_none() && tr.divergence.is_none() && rep.trace_note.is_none() {
-        rep.trace_note =
-            Some("traces identical: zure originates outside traced units (main program, untraced or pure procedures)".into());
-    }
+        Ok((t, tdata, nu)) => {
+            tr = t;
+            log(format!("instrumented {nu} units"));
+            if verdict == Verdict::Zure && !is_zure(&tdata) {
+                let others: Vec<bool> = culprit.iter().map(|c| !c).collect();
+                if mixed && others.iter().any(|&x| x) {
+                    log("zure vanished under instrumentation; retrying with culprit files untouched".into());
+                    match run_stage(&others, "trace_boundary")? {
+                        Ok((tr2, tdata2, _)) if is_zure(&tdata2) => {
+                            tr = tr2;
+                            boundary = true;
+                            rep.trace_note = Some(format!(
+                                "instrumentation hid the zure; {} left uninstrumented, difference shown at the calls into it",
+                                rep.files.join(", ")
+                            ));
+                        }
+                        _ => rep.trace_note = Some("instrumentation changed optimization; zure did not reproduce in traced builds".into()),
+                    }
+                } else {
+                    rep.trace_note = Some("instrumentation changed optimization; zure did not reproduce in traced build".into());
+                }
+            }
+            if tr.first_diff.is_none() && tr.divergence.is_none() && rep.trace_note.is_none() {
+                rep.trace_note =
+                    Some("traces identical: zure originates outside traced units (main program, untraced or pure procedures)".into());
+            }
+            true
+        }
+    };
 
     // ---- stage 3: loops inside the culprit routine
     let inside = |h: &Option<Hit>| h.as_ref().filter(|h| h.at == "exit" && h.where_.starts_with("inside")).cloned();
@@ -799,7 +818,7 @@ pub fn locate(cfg: &Config, target: &str, sink: &Sink) -> Result<LocateReport> {
             Err(e) => rep.loop_note = Some(format!("loop probes failed: {}", e.to_string().lines().next().unwrap_or(""))),
         }
     }
-    rep.trace = Some(tr);
+    rep.trace = traced.then_some(tr);
 
     // ---- fix: flags that remove the zure when added to the culprit files
     if verdict == Verdict::Zure && cfg.locate.fix {
@@ -814,16 +833,14 @@ pub fn locate(cfg: &Config, target: &str, sink: &Sink) -> Result<LocateReport> {
         } } else { cfg.locate.fix_flags.clone() };
         if cands.is_empty() {
             rep.fix_note = Some("no fix flags known for this compiler (set locate.fix_flags)".into());
-        } else if files.is_empty() && !cx.external() {
-            rep.fix_note = Some("culprit file unknown: fix flags not tried".into());
         } else {
-            log(format!("fix: trying {} on {}", cands.join(", "), if cx.external() { "the whole build".to_string() } else { files.join(", ") }));
             let mut k = 0;
-            let mut memo: HashMap<Vec<String>, Verdict> = HashMap::new();
-            let mut try_fix = |extra: &[String]| -> Result<Verdict> {
+            let mut memo: HashMap<(Vec<String>, bool), Verdict> = HashMap::new();
+            // extra flags on the culprit files, or on every file and the link (`whole`)
+            let mut try_fix = |extra: &[String], whole: bool| -> Result<Verdict> {
                 let mut key = extra.to_vec();
                 key.sort();
-                if let Some(v) = memo.get(&key) {
+                if let Some(v) = memo.get(&(key.clone(), whole)) {
                     return Ok(*v);
                 }
                 k += 1;
@@ -836,56 +853,75 @@ pub fn locate(cfg: &Config, target: &str, sink: &Sink) -> Result<LocateReport> {
                     let srcs = cx
                         .files
                         .iter()
-                        .map(|p| Src { path: p.clone(), text: None, flags: if files.contains(&rel(cfg, p)) { fl.clone() } else { tb.flags.clone() } })
+                        .map(|p| Src { path: p.clone(), text: None, flags: if whole || files.contains(&rel(cfg, p)) { fl.clone() } else { tb.flags.clone() } })
                         .collect();
-                    cx.link_exe(tb, srcs, &tb.flags, &d, cx.jobs)?
+                    cx.link_exe(tb, srcs, if whole { &fl } else { &tb.flags }, &d, cx.jobs)?
                 };
                 let data = build::run(cfg, &exe, &d.join("run"), &tb.env)?;
                 let v = judge(cfg, &reference, &data).verdict();
-                memo.insert(key, v);
+                memo.insert((key, whole), v);
                 Ok(v)
             };
-            let mut tried = Vec::new();
-            for c in &cands {
-                let extra = vec![c.clone()];
-                match try_fix(&extra) {
-                    Ok(v) => {
-                        log(format!("  {c} -> {}", v.text()));
-                        if v != Verdict::Zure && v != Verdict::Failed {
-                            rep.fixes.push(Fix { flags: extra, files: if cx.external() { vec![] } else { files.clone() }, verdict: v });
+            let ok = |v: &Verdict| *v != Verdict::Zure && *v != Verdict::Failed;
+            // culprit files first; the whole build when they alone do not help (several
+            // files drift together, or the caller of the traced routine is the cause)
+            let scopes: &[bool] = if cx.external() || files.is_empty() {
+                &[true]
+            } else if files.len() >= n {
+                &[false]
+            } else {
+                &[false, true]
+            };
+            for &whole in scopes {
+                let on: Vec<String> = if whole { vec![] } else { files.clone() };
+                log(format!("fix: trying {} on {}", cands.join(", "), if whole { "the whole build".to_string() } else { files.join(", ") }));
+                for c in &cands {
+                    let extra = vec![c.clone()];
+                    match try_fix(&extra, whole) {
+                        Ok(v) => {
+                            log(format!("  {c} -> {}", v.text()));
+                            if ok(&v) {
+                                rep.fixes.push(Fix { flags: extra, files: on.clone(), verdict: v });
+                            }
                         }
+                        Err(e) => log(format!("  {c} -> failed: {}", e.to_string().lines().next().unwrap_or(""))),
                     }
-                    Err(e) => log(format!("  {c} -> failed: {}", e.to_string().lines().next().unwrap_or(""))),
                 }
-                tried.push(c.clone());
-            }
-            if rep.fixes.is_empty() && cands.len() > 1 {
-                let ok = |v: &Verdict| *v != Verdict::Zure && *v != Verdict::Failed;
-                match try_fix(&cands) {
-                    Err(e) => log(format!("  all together -> failed: {}", e.to_string().lines().next().unwrap_or(""))),
-                    Ok(v) => {
-                        log(format!("  all together -> {}", v.text()));
-                        if ok(&v) {
-                            // smallest combination that still works
-                            let mut best = (cands.clone(), v);
-                            ddmin((0..cands.len()).collect(), &mut |set| {
-                                let fl: Vec<String> = set.iter().map(|&i| cands[i].clone()).collect();
-                                let r = try_fix(&fl).map(|v| {
-                                    log(format!("  {} -> {}", fl.join(" "), v.text()));
-                                    if ok(&v) && fl.len() < best.0.len() {
-                                        best = (fl.clone(), v);
-                                    }
-                                    ok(&v)
-                                });
-                                Ok(r.unwrap_or(false))
-                            })?;
-                            rep.fixes.push(Fix { flags: best.0, files: if cx.external() { vec![] } else { files.clone() }, verdict: best.1 });
+                if rep.fixes.is_empty() && cands.len() > 1 {
+                    match try_fix(&cands, whole) {
+                        Err(e) => log(format!("  all together -> failed: {}", e.to_string().lines().next().unwrap_or(""))),
+                        Ok(v) => {
+                            log(format!("  all together -> {}", v.text()));
+                            if ok(&v) {
+                                // smallest combination that still works
+                                let mut best = (cands.clone(), v);
+                                ddmin((0..cands.len()).collect(), &mut |set| {
+                                    let fl: Vec<String> = set.iter().map(|&i| cands[i].clone()).collect();
+                                    let r = try_fix(&fl, whole).map(|v| {
+                                        log(format!("  {} -> {}", fl.join(" "), v.text()));
+                                        if ok(&v) && fl.len() < best.0.len() {
+                                            best = (fl.clone(), v);
+                                        }
+                                        ok(&v)
+                                    });
+                                    Ok(r.unwrap_or(false))
+                                })?;
+                                rep.fixes.push(Fix { flags: best.0, files: on.clone(), verdict: best.1 });
+                            }
                         }
                     }
+                }
+                if !rep.fixes.is_empty() {
+                    break;
                 }
             }
             if rep.fixes.is_empty() {
-                rep.fix_note = Some(format!("none of {} removed the zure", tried.join(", ")));
+                let to = match scopes {
+                    [false, true] => "on the culprit files or the whole build",
+                    [true] => "on the whole build",
+                    _ => "on the culprit files",
+                };
+                rep.fix_note = Some(format!("none of {} removed the zure {to}", cands.join(", ")));
             }
         }
     }
