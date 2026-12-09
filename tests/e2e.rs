@@ -512,4 +512,30 @@ rel_tol = 1e-10
     let out = sh(zure().args(["locate", "lf-fast"]).current_dir(&d));
     assert!(out.contains("subroutine CALC_FLUX"), "{out}");
     assert!(out.contains("✓ fix: add --no-fast-math to flux.f"), "{out}");
+    // free form without --implicit-interface: the traced build adds it
+    let d = tmp("lfortran_f90");
+    copy_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/lorenz"), &d);
+    let toml = format!(
+        r#"[project]
+name = "lorenz-lf"
+sources = ["lorenz_m.f90", "main.f90"]
+outputs = ["stdout"]
+
+[[build]]
+label = "lf"
+compiler = "{lf}"
+baseline = true
+
+[[build]]
+label = "lf-fast"
+compiler = "{lf}"
+flags = ["--fast"]
+
+[compare]
+rel_tol = 1e-10
+"#
+    );
+    std::fs::write(d.join("zure.toml"), toml).unwrap();
+    let out = sh(zure().args(["locate", "lf-fast"]).current_dir(&d));
+    assert!(out.contains("trace records compared") && !out.contains('\x1b'), "{out}");
 }

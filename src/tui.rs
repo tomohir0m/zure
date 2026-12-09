@@ -101,7 +101,7 @@ impl App {
     }
 
     fn log(&mut self, s: String) {
-        for l in s.lines() {
+        for l in crate::build::plain(&s).lines() {
             self.logs.push(l.to_string());
         }
         let n = self.logs.len();

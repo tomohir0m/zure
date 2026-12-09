@@ -22,6 +22,14 @@ fn tail(s: &str, n: usize) -> String {
     v[v.len().saturating_sub(n)..].join("\n")
 }
 
+/// Output without ANSI escape sequences (LFortran colors its messages even into a pipe) and
+/// carriage returns, which break terminal layouts.
+pub fn plain(s: &str) -> String {
+    static RE: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-_]|\r").unwrap());
+    RE.replace_all(s, "").into_owned()
+}
+
 fn exec(cmd: &mut Command, what: &str) -> Result<String> {
     let out = cmd
         .output()
@@ -30,9 +38,19 @@ fn exec(cmd: &mut Command, what: &str) -> Result<String> {
     if !out.status.success() {
         let mut e = String::from_utf8_lossy(&out.stderr).into_owned();
         e.push_str(&stdout);
-        bail!("{what} failed:\n{}", tail(&e, 15));
+        bail!("{what} failed:\n{}", tail(&plain(&e), 15));
     }
     Ok(stdout)
+}
+
+/// Flags of a traced build: without the ones that only enforce the language standard, and for
+/// LFortran with implicit interfaces, as the trace calls have none.
+pub fn traced_flags(flags: &[String], lfortran: bool) -> Vec<String> {
+    let mut f = strip_std(flags);
+    if lfortran && !f.iter().any(|x| x == "--implicit-interface") {
+        f.push("--implicit-interface".into());
+    }
+    f
 }
 
 /// Flags that only enforce the language standard; dropped for traced builds.
@@ -497,7 +515,7 @@ pub fn run(cfg: &Config, exe: &Path, run_dir: &Path, env: &BTreeMap<String, Stri
     };
     if !status.success() {
         let e = fs::read_to_string(run_dir.join("stderr")).unwrap_or_default();
-        bail!("program exited with {status}:\n{}", tail(&e, 10));
+        bail!("program exited with {status}:\n{}", tail(&plain(&e), 10));
     }
     read_outputs(cfg, run_dir)
 }
@@ -624,6 +642,15 @@ pub fn read_outputs(cfg: &Config, run_dir: &Path) -> Result<RunData> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_output() {
+        assert_eq!(plain("\x1b[0;31;1msemantic error\x1b[0m: x\r\n"), "semantic error: x\n");
+        let f = |v: &[&str], l| traced_flags(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>(), l);
+        assert_eq!(f(&["--fast"], true), ["--fast", "--implicit-interface"]);
+        assert_eq!(f(&["--implicit-interface"], true), ["--implicit-interface"]);
+        assert_eq!(f(&["-O3"], false), ["-O3"]);
+    }
 
     #[test]
     fn fpm_manifest_for_traces() {

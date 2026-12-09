@@ -1,6 +1,6 @@
 //! Orchestration: build matrix, noise floor, locate.
 
-use crate::build::{self, compile_all, exe_name, link, strip_std, Src, Toolchain};
+use crate::build::{self, compile_all, exe_name, link, strip_std, traced_flags, Src, Toolchain};
 use crate::compare::{diff, noise_floor, Diff, RunData, Tol, Verdict};
 use crate::config::{slug, Build, Config};
 use crate::fortran::{self, Globals, Opts, UnitInfo};
@@ -473,7 +473,7 @@ fn traced_exe(
             probes += r.probes;
             text = Some(Arc::new(r.text));
         }
-        srcs.push(Src { path: p.clone(), text, flags: strip_std(&file_flags[i]) });
+        srcs.push(Src { path: p.clone(), text, flags: traced_flags(&file_flags[i], lfortran) });
     }
     if first {
         bail!("nothing to instrument");
@@ -483,7 +483,7 @@ fn traced_exe(
             .iter()
             .filter_map(|s| s.text.as_ref().map(|t| (rel(cfg, &s.path), t.to_string())))
             .collect();
-        build::external_build(cfg, b, &strip_std(&b.flags), dir, &repl)?
+        build::external_build(cfg, b, &traced_flags(&b.flags, lfortran), dir, &repl)?
     } else {
         cx.link_exe(b, srcs, &strip_std(lflags), dir, cx.jobs)?
     };
