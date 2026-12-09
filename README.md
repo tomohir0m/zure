@@ -34,7 +34,7 @@ cargo install --path .
 ## Usage
 
 ```sh
-zure init           # create a zure.toml template
+zure init           # create a zure.toml template (from fpm.toml in an fpm package)
 zure                # TUI (r: run, l: locate, p: report, q: quit)
 zure run            # print the table (exit code 1 if any ZURE)
 zure locate "gfortran -O3fm"
@@ -123,6 +123,14 @@ assumed_size = true                  # V(*) rewritten as v(:): compare the eleme
 ```
 
 An assumed-size array records only its first `locate.assumed_size` elements, so with `assumed_size = true` it is compared with the whole array on those elements, in the full-value pass only (digests cover different elements). Arrays whose size changed otherwise are not matched.
+
+### fpm packages
+
+In a directory with `fpm.toml`, `zure init` reads the package: the library sources (`src/` or `library.source-dir`, recursively), the first program (`[[executable]]` or `app/`), `include-dir` and `build.link`. Without dependencies zure compiles the sources itself, so `zure locate` can search files; with dependencies it writes `build = "fpm install --prefix zure-bin"`, and fpm takes each build's compiler and flags from `FPM_FC` / `FPM_FFLAGS`.
+
+### GitHub Actions
+
+[examples/github-actions/zure.yml](examples/github-actions/zure.yml) runs `zure run --json` on every push and pull request, writes the table to the job summary with the `zure locate` report of each drifting build, keeps `zure.json` as an artifact, and fails the job on ZURE. Copy it to `.github/workflows/` next to `zure.toml`.
 
 ## Configuration
 

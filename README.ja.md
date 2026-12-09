@@ -34,7 +34,7 @@ cargo install --path .
 ## 使い方
 
 ```sh
-zure init           # zure.toml の雛形を作成
+zure init           # zure.toml の雛形を作成（fpm パッケージでは fpm.toml から）
 zure                # TUI（r: 実行, l: 原因特定, p: レポート, q: 終了）
 zure run            # 表を出力（ZURE があれば終了コード 1）
 zure locate "gfortran -O3fm"
@@ -123,6 +123,14 @@ assumed_size = true                  # V(*) を v(:) に書き換えた配列: �
 ```
 
 大きさ引継ぎ配列は先頭の `locate.assumed_size` 要素だけを記録します。`assumed_size = true` にすると、その要素について配列全体と比べます。比較するのは値を記録するパスだけです（ダイジェストは対象の要素が違うため）。それ以外で大きさが変わった配列は対応付けられません。
+
+### fpm パッケージ
+
+`fpm.toml` があるディレクトリで `zure init` を実行すると、パッケージの構成を読み取ります。対象は、ライブラリのソース（`src/` または `library.source-dir` 以下を再帰的に）、最初のプログラム（`[[executable]]` または `app/`）、`include-dir`、`build.link` です。依存パッケージがなければ zure がソースを直接コンパイルするので、`zure locate` のファイル探索も使えます。依存パッケージがあれば `build = "fpm install --prefix zure-bin"` を書き出し、各ビルドのコンパイラとフラグは `FPM_FC` / `FPM_FFLAGS` で fpm に渡します。
+
+### GitHub Actions
+
+[examples/github-actions/zure.yml](examples/github-actions/zure.yml) は、push と pull request のたびに `zure run --json` を実行します。結果の表と、ZURE になったビルドの `zure locate` の結果をジョブのサマリーに書き、`zure.json` を成果物として残し、ZURE があればジョブを失敗させます。`zure.toml` のあるリポジトリの `.github/workflows/` にコピーして使います。
 
 ## 設定
 

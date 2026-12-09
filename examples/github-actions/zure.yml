@@ -1,0 +1,43 @@
+# Numerical regression check: copy to .github/workflows/zure.yml next to zure.toml.
+name: zure
+
+on: [push, pull_request]
+
+jobs:
+  zure:
+    runs-on: ubuntu-latest
+    env:
+      ZURE: v0.0.6
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y gfortran
+      - name: Install zure
+        run: |
+          n=zure-$ZURE-x86_64-linux-musl
+          curl -sL https://github.com/tomohir0m/zure/releases/download/$ZURE/$n.tar.gz | tar xz
+          echo "$PWD/$n" >> "$GITHUB_PATH"
+      - name: Compare builds
+        run: |
+          set +e
+          zure run -q --json > zure.json
+          code=$?
+          {
+            echo "## zure"
+            echo
+            echo "| build | max_rel_err | max_ulp | verdict |"
+            echo "|---|---|---|---|"
+            jq -r '.builds[] | "| \(.label) | \(.diff.max_rel // "-") | \(.diff.max_ulp // "-") | \(.verdict) |"' zure.json
+          } >> "$GITHUB_STEP_SUMMARY"
+          # where each drifting build starts to differ
+          for b in $(jq -r '.builds[] | select(.verdict == "Zure") | .label | @base64' zure.json); do
+            b=$(echo "$b" | base64 -d)
+            { echo; echo "<details><summary>locate: $b</summary>"; echo; echo '```'
+              zure locate "$b" 2>/dev/null
+              echo '```'; echo "</details>"; } >> "$GITHUB_STEP_SUMMARY"
+          done
+          exit $code
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zure
+          path: zure.json
