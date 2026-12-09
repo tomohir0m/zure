@@ -94,7 +94,7 @@ fn rel(cfg: &Config, p: &Path) -> String {
     p.strip_prefix(&cfg.root).unwrap_or(p).to_string_lossy().replace('\\', "/")
 }
 
-/// Project-wide build context.
+/// Build context of one source set: the project's, or a build's own `sources`.
 struct Cx<'a> {
     cfg: &'a Config,
     files: Vec<PathBuf>,
@@ -107,11 +107,12 @@ struct Cx<'a> {
 }
 
 impl<'a> Cx<'a> {
-    fn new(cfg: &'a Config) -> Result<Self> {
+    /// Context of build `g`'s sources, shared by every build with the same sources.
+    fn new(cfg: &'a Config, g: usize) -> Result<Self> {
         let all: Vec<String> = cfg.builds.iter().flat_map(|b| b.flags.iter().cloned()).collect();
         let width = fortran::fixed_width(&all);
-        let srcs = cfg.sources()?;
-        let mut incs = cfg.include_dirs();
+        let srcs = cfg.sources_of(g)?;
+        let mut incs = cfg.include_dirs_of(g);
         for s in &srcs {
             if let Some(p) = s.parent() {
                 if !incs.iter().any(|x| x == p) {
@@ -130,7 +131,13 @@ impl<'a> Cx<'a> {
             .files
             .iter()
             .map(|p| {
-                let mut v: Vec<String> = cfg.builds.iter().filter_map(|b| cx.source(b, &b.flags, p).ok()).collect();
+                let mut v: Vec<String> = cfg
+                    .builds
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, _)| cfg.same_sources(*j, g))
+                    .filter_map(|(_, b)| cx.source(b, &b.flags, p).ok())
+                    .collect();
                 v.sort();
                 v.dedup();
                 v
@@ -229,11 +236,26 @@ fn judge(cfg: &Config, r: &Reference, d: &RunData) -> Diff {
 }
 
 pub fn run_all(cfg: &Config, sink: &Sink) -> Result<Results> {
-    let cx = Cx::new(cfg)?;
     let n = cfg.builds.len();
     let bi = cfg.baseline();
+    // one context per source set
+    let mut groups: Vec<(usize, Cx)> = Vec::new();
+    let mut of = vec![0usize; n];
+    for i in 0..n {
+        of[i] = match groups.iter().position(|(g, _)| cfg.same_sources(*g, i)) {
+            Some(k) => k,
+            None => {
+                groups.push((i, Cx::new(cfg, i)?));
+                groups.len() - 1
+            }
+        };
+    }
+    let cx = &groups[of[bi]].1;
     let work = cfg.work_dir();
     sink(Ev::Log(format!("{} sources, {} builds", cx.files.len(), n)));
+    for (g, c) in groups.iter().filter(|(g, _)| !cfg.same_sources(*g, bi)) {
+        sink(Ev::Log(format!("{}: own sources ({} files)", cfg.label(*g), c.files.len())));
+    }
 
     struct Out {
         exe: PathBuf,
@@ -255,7 +277,7 @@ pub fn run_all(cfg: &Config, sink: &Sink) -> Result<Results> {
                 let dir = work.join("build").join(slug(&label));
                 sink(Ev::Status(label.clone(), "building".into()));
                 let r = (|| -> Result<Out> {
-                    let exe = cx.exe(i, &dir, inner)?;
+                    let exe = groups[of[i]].1.exe(i, &dir, inner)?;
                     sink(Ev::Status(label.clone(), "running".into()));
                     let t0 = Instant::now();
                     let data = build::run(cfg, &exe, &dir.join("run0"), &cfg.builds[i].env)?;
@@ -481,7 +503,15 @@ fn trace_run(cfg: &Config, exe: &Path, dir: &Path, env: &BTreeMap<String, String
 const NEVER: u64 = 9_000_000_000_000_000_000;
 
 /// Digest pass, then full values from the first mismatch.
-fn trace_pair(cx: &Cx, base: (&Path, &Build), tgt: (&Path, &Build), dir: &Path, units: &HashMap<String, UnitInfo>, sink: &Sink) -> Result<(TraceResult, RunData)> {
+fn trace_pair(
+    cx: &Cx,
+    base: (&Path, &Build),
+    tgt: (&Path, &Build),
+    dir: &Path,
+    units: &HashMap<String, UnitInfo>,
+    sink: &Sink,
+    m: &trace::Match,
+) -> Result<(TraceResult, RunData)> {
     let cfg = cx.cfg;
     let lc = &cfg.locate;
     let tol = Tol::from_cfg(&cfg.compare);
@@ -489,12 +519,16 @@ fn trace_pair(cx: &Cx, base: (&Path, &Build), tgt: (&Path, &Build), dir: &Path, 
         sink(Ev::Log("  digest pass".into()));
         let (_, bt) = trace_run(cfg, base.0, &dir.join("base1"), &base.1.env, NEVER, 0, lc.trace_limit as i64)?;
         let (tdata1, tt) = trace_run(cfg, tgt.0, &dir.join("target1"), &tgt.1.env, NEVER, 0, lc.trace_limit as i64)?;
-        let sc = trace::digest_scan(&bt, &tt, lc.rank)?;
+        let sc = trace::digest_scan_m(&bt, &tt, lc.rank, m)?;
         match sc.first {
             Some(k) => {
                 sink(Ev::Log(format!("  first digest mismatch at record {k}; full pass")));
-                // headers only before k
-                (k, lc.window, -1)
+                // headers only before k; loose pairing skips records, so each trace has its own number
+                let ks = match m {
+                    trace::Match::Strict => (k, k),
+                    trace::Match::Loose(_) => trace::raw_records(&bt, &tt, lc.rank, k, m)?.unwrap_or((k, k)),
+                };
+                (ks, lc.window, -1)
             }
             None => {
                 let res = TraceResult { records: sc.records, divergence: sc.divergence, truncated: sc.truncated, ..Default::default() };
@@ -502,13 +536,13 @@ fn trace_pair(cx: &Cx, base: (&Path, &Build), tgt: (&Path, &Build), dir: &Path, 
             }
         }
     } else {
-        (1, lc.trace_limit, 0)
+        ((1, 1), lc.trace_limit, 0)
     };
-    let (_, bt) = trace_run(cfg, base.0, &dir.join("base2"), &base.1.env, from, lim, dlim)?;
-    let (tdata, tt) = trace_run(cfg, tgt.0, &dir.join("target2"), &tgt.1.env, from, lim, dlim)?;
-    let mut r = trace::compare(&bt, &tt, lc.rank, units, lc.ulp_tol, &tol)?;
+    let (_, bt) = trace_run(cfg, base.0, &dir.join("base2"), &base.1.env, from.0, lim, dlim)?;
+    let (tdata, tt) = trace_run(cfg, tgt.0, &dir.join("target2"), &tgt.1.env, from.1, lim, dlim)?;
+    let mut r = trace::compare_m(&bt, &tt, lc.rank, units, lc.ulp_tol, &tol, m)?;
     if lc.digest {
-        r.first_digest = Some(from);
+        r.first_digest = Some(from.0);
     }
     Ok((r, tdata))
 }
@@ -602,13 +636,41 @@ fn loop_stage(
     Ok(trace::loop_delta(&bt, &tt, lc.rank, &h.unit, h.call, &units, lc.ulp_tol, &tol, significant)?.map(|x| (x, tdata)))
 }
 
+/// Locate against a build of other sources (a rewrite): no file search, loop search or fix
+/// flags; the trace compares the routines both have, variables matched by name.
+fn locate_rewrite(cx: &Cx, cxt: &Cx, (bb, tb): (&Build, &Build), ldir: &Path, rep: &mut LocateReport, sink: &Sink) -> Result<()> {
+    let log = |s: String| sink(Ev::Log(s));
+    rep.files_note = Some("different sources: file search skipped".into());
+    log("stage 2: subroutine trace (different sources: routines in both, variables by name)".into());
+    let d = ldir.join("trace");
+    let (nb, nt) = (cx.files.len(), cxt.files.len());
+    let base = traced_exe(cx, bb, &vec![true; nb], &vec![bb.flags.clone(); nb], &bb.flags, &d.join("bexe"), None)?;
+    let tgt = traced_exe(cxt, tb, &vec![true; nt], &vec![tb.flags.clone(); nt], &tb.flags, &d.join("texe"), None)?;
+    let names = |t: &Traced| -> HashSet<String> { t.units.iter().map(|u| u.name.clone()).collect() };
+    let common: HashSet<String> = names(&base).intersection(&names(&tgt)).cloned().collect();
+    log(format!("instrumented {} and {} units, {} in both", base.units.len(), tgt.units.len(), common.len()));
+    if common.is_empty() {
+        rep.trace_note = Some("no subroutine or function with the same name in both sources".into());
+        return Ok(());
+    }
+    let units: HashMap<String, UnitInfo> = base.units.iter().map(|u| (u.name.clone(), u.clone())).collect();
+    let (tr, _) = trace_pair(cx, (&base.exe, bb), (&tgt.exe, tb), &d, &units, sink, &trace::Match::Loose(common))?;
+    if tr.first_diff.is_none() && tr.divergence.is_none() {
+        rep.trace_note = Some("the routines in both agree: the difference comes from routines in only one of them or the main program".into());
+    }
+    rep.trace = Some(tr);
+    Ok(())
+}
+
 pub fn locate(cfg: &Config, target: &str, sink: &Sink) -> Result<LocateReport> {
-    let cx = Cx::new(cfg)?;
     let bi = cfg.baseline();
     let ti = cfg.index_of(target).ok_or_else(|| anyhow!("unknown build: {target}"))?;
     if ti == bi {
         bail!("{target} is the baseline");
     }
+    let cx = Cx::new(cfg, bi)?;
+    // the target compiles other sources (a rewrite)
+    let cxt = if cfg.same_sources(bi, ti) { None } else { Some(Cx::new(cfg, ti)?) };
     let (bl, tl) = (cfg.label(bi), cfg.label(ti));
     let (bb, tb) = (&cfg.builds[bi], &cfg.builds[ti]);
     let ldir = cfg.work_dir().join("locate").join(slug(&tl));
@@ -623,7 +685,14 @@ pub fn locate(cfg: &Config, target: &str, sink: &Sink) -> Result<LocateReport> {
     for nb in &cfg.noise.builds {
         if let Some(j) = cfg.index_of(nb) {
             let d = ldir.join(format!("noise_{}", slug(nb)));
-            let r = cx.exe(j, &d, cx.jobs).and_then(|e| build::run(cfg, &e, &d.join("run0"), &cfg.builds[j].env));
+            let own;
+            let c = if cfg.same_sources(j, bi) {
+                &cx
+            } else {
+                own = Cx::new(cfg, j)?;
+                &own
+            };
+            let r = c.exe(j, &d, cx.jobs).and_then(|e| build::run(cfg, &e, &d.join("run0"), &cfg.builds[j].env));
             match r {
                 Ok(x) => others.push(x),
                 Err(e) => log(format!("noise build {nb} failed: {e:#}")),
@@ -633,7 +702,7 @@ pub fn locate(cfg: &Config, target: &str, sink: &Sink) -> Result<LocateReport> {
     let reference = reference(cfg, &base_exe, &bdir, first, others, sink);
     let is_zure = |d: &RunData| judge(cfg, &reference, d).verdict() == Verdict::Zure;
     let tdir = ldir.join("target");
-    let tgt_exe = cx.exe(ti, &tdir, cx.jobs)?;
+    let tgt_exe = cxt.as_ref().unwrap_or(&cx).exe(ti, &tdir, cx.jobs)?;
     let tgt = build::run(cfg, &tgt_exe, &tdir.join("run0"), &tb.env)?;
     let verdict = judge(cfg, &reference, &tgt).verdict();
     let mut rep = LocateReport {
@@ -652,6 +721,14 @@ pub fn locate(cfg: &Config, target: &str, sink: &Sink) -> Result<LocateReport> {
     };
     if verdict != Verdict::Zure {
         log(format!("{tl}: {} — tracing anyway for first difference", verdict.text()));
+    }
+    if let Some(cxt) = &cxt {
+        locate_rewrite(&cx, cxt, (bb, tb), &ldir, &mut rep, sink)?;
+        rep.hints = crate::report::hints(cfg, bi, ti, &rep);
+        let mut res = load_results(cfg).unwrap_or_default();
+        res.locates.insert(tl.clone(), rep.clone());
+        save_results(cfg, &res)?;
+        return Ok(rep);
     }
 
     // ---- stage 1: file search (same compiler, direct build)
@@ -750,7 +827,7 @@ pub fn locate(cfg: &Config, target: &str, sink: &Sink) -> Result<LocateReport> {
                 which.join(", ")
             )));
         }
-        let (tr, tdata) = trace_pair(&cx, (&base.exe, bb), (&tgt.exe, tb), &d, &units, sink)?;
+        let (tr, tdata) = trace_pair(&cx, (&base.exe, bb), (&tgt.exe, tb), &d, &units, sink, &trace::Match::Strict)?;
         Ok(Ok((tr, tdata, nu)))
     };
     let instr: Vec<bool> = (0..n).map(|i| rep.files.is_empty() || culprit[i]).collect();
@@ -951,8 +1028,8 @@ pub struct Manifest {
 
 /// Build `build` instrumented, run it and store outputs + trace in a portable directory.
 pub fn record(cfg: &Config, build: &str, out: Option<&Path>, from: Option<u64>, sink: &Sink) -> Result<PathBuf> {
-    let cx = Cx::new(cfg)?;
     let i = cfg.index_of(build).ok_or_else(|| anyhow!("unknown build: {build}"))?;
+    let cx = Cx::new(cfg, i)?;
     let b = &cfg.builds[i];
     let label = cfg.label(i);
     let dir = out.map(Path::to_path_buf).unwrap_or_else(|| cfg.work_dir().join("record").join(slug(&label)));

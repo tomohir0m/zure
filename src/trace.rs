@@ -383,6 +383,7 @@ pub struct Scan {
 /// A difference at a call's entry is held back: if the matching exit (and everything
 /// in between) agrees, the differing input was never used (output-only argument,
 /// uninitialized work array) and the scan goes on.
+#[cfg(test)]
 pub fn digest_scan(base: &Path, tgt: &Path, rank: usize) -> Result<Scan> {
     digest_scan_m(base, tgt, rank, &Match::Strict)
 }
@@ -599,6 +600,7 @@ fn settled(res: &TraceResult, held: &[Held]) -> (bool, bool) {
 }
 
 /// Pass 2: compare full values (records written in full mode).
+#[cfg(test)]
 pub fn compare(
     base: &Path,
     tgt: &Path,

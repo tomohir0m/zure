@@ -107,6 +107,8 @@ loose: 2 units in both
 for values, record A again with --from 3 and B with --from 5, and diff those records with --loose
 ```
 
+1つの `zure.toml` でも同じことができます。`[[build]]` に書き換え版の `sources` を指定すると（上の例）、`zure run` がその出力をベースラインと比べ、`zure locate rewrite` が両方のコードをトレースして、最初にズレたルーチンを報告します。ソースが異なる場合、ファイル探索・ループ探索・対処フラグの検証は行いません。
+
 両方にあるサブルーチンと関数だけを比較し、新しく足した補助ルーチンや削除したルーチンは飛ばします。変数は名前・型・要素数で対応付けます。COMMON 変数は同じ名前のモジュール変数と対応し、関数の戻り値は名前が違っても対応します。片方にしかない変数は無視します。名前を変えたルーチンや引数、記録される要素数が変わった配列（大きさ引継ぎ配列から形状引継ぎ配列への変更など）は対応付けられません。
 
 ## 設定
@@ -153,6 +155,12 @@ flags = ["-O3", "-ffast-math", "-march=native"]
 compiler = "flang"
 flags = ["-O2"]
 env = { OMP_NUM_THREADS = "4" }
+
+[[build]]
+label = "rewrite"                    # 同じプログラムの書き換え版（後述）
+compiler = "gfortran"
+flags = ["-O0"]
+sources = ["new/*.f90"]              # プロジェクトの代わりに使う独自のソース（と `include`）
 
 [compare]
 abs_tol = 0.0

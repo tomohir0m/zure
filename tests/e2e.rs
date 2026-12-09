@@ -275,6 +275,58 @@ flags = [\"-O2\"]
     assert!(out.contains("subroutine ACC (call #1, exit)"), "{out}");
 }
 
+/// One zure.toml: the FORTRAN 77 code as baseline, its rewrite as builds with own `sources`.
+#[test]
+fn rewrite_locate() {
+    if fc().as_deref() != Some("gfortran") {
+        eprintln!("skipped: needs gfortran");
+        return;
+    }
+    let d = tmp("rewrite");
+    std::fs::write(d.join("main.f"), F77_MAIN).unwrap();
+    std::fs::write(d.join("calc.f"), F77_CALC).unwrap();
+    std::fs::create_dir_all(d.join("new")).unwrap();
+    std::fs::write(d.join("new/prog.f90"), F90_ALL).unwrap();
+    std::fs::write(
+        d.join("zure.toml"),
+        r#"[project]
+name = "rewrite"
+sources = ["main.f", "calc.f"]
+outputs = ["stdout"]
+
+[[build]]
+label = "f77"
+compiler = "gfortran"
+flags = ["-O0"]
+baseline = true
+
+[[build]]
+label = "f77-O2"
+compiler = "gfortran"
+flags = ["-O2"]
+
+[[build]]
+label = "new"
+compiler = "gfortran"
+flags = ["-O0"]
+sources = ["new/prog.f90"]
+"#,
+    )
+    .unwrap();
+    let o = zure().args(["run", "-q"]).current_dir(&d).output().unwrap();
+    let table = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert_eq!(o.status.code(), Some(1), "{table}");
+    let row = |l: &str| table.lines().find(|x| x.starts_with(l)).unwrap_or("").to_string();
+    assert!(row("f77-O2").contains("identical"), "{table}");
+    assert!(row("new ").contains("ZURE"), "{table}");
+    let out = sh(zure().args(["locate", "new"]).current_dir(&d));
+    assert!(out.contains("different sources: file search skipped"), "{out}");
+    assert!(out.contains("subroutine ACC (call #1, exit)") && out.contains("result ACC"), "{out}");
+    // the same-source build is located as before
+    let out = sh(zure().args(["locate", "f77-O2"]).current_dir(&d));
+    assert!(!out.contains("different sources"), "{out}");
+}
+
 /// `zure locate` with LFortran (`ZURE_TEST_LFORTRAN`, default `lfortran`). Not on Windows:
 /// LFortran writes stream files in text mode there.
 #[test]

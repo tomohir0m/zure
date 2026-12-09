@@ -107,6 +107,8 @@ loose: 2 units in both
 for values, record A again with --from 3 and B with --from 5, and diff those records with --loose
 ```
 
+The same works within one `zure.toml`: give the rewrite its own `sources` in a `[[build]]` (above). `zure run` compares its outputs with the baseline, and `zure locate rewrite` traces both codes and reports the first routine that differs; with different sources the file search, loop search and fix flags are skipped.
+
 Only subroutines and functions found in both are compared; new helpers and removed routines are skipped. Variables are matched by name, type and size: a COMMON variable matches a module variable of the same name, and function results match whatever their names. Variables found in only one of them are ignored. Renamed routines or arguments, and arrays whose recorded size changed (assumed-size to assumed-shape), are not matched.
 
 ## Configuration
@@ -153,6 +155,12 @@ flags = ["-O3", "-ffast-math", "-march=native"]
 compiler = "flang"
 flags = ["-O2"]
 env = { OMP_NUM_THREADS = "4" }
+
+[[build]]
+label = "rewrite"                    # a rewrite of the same program (see below)
+compiler = "gfortran"
+flags = ["-O0"]
+sources = ["new/*.f90"]              # own sources (and `include`) instead of the project's
 
 [compare]
 abs_tol = 0.0

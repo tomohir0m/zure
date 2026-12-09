@@ -129,6 +129,9 @@ pub fn hints(cfg: &Config, bi: usize, ti: usize, r: &LocateReport) -> Vec<String
         .map(|h| h.culprit.clone())
         .unwrap_or_else(|| "the culprit routine".into());
     let mut v = Vec::new();
+    if !cfg.same_sources(bi, ti) {
+        v.push(format!("the builds compile different sources: compare {unit} with its counterpart in the other sources"));
+    }
     if has("fast-math") || has("Ofast") || has("fp-model=fast") || has("ffp-model=fast") {
         v.push(format!(
             "fast-math allows reassociation and reciprocal approximation; build {unit} with -fno-fast-math (or -fp-model=precise) or fix the summation order"
