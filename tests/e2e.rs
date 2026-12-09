@@ -514,11 +514,14 @@ rel_tol = 1e-10
     assert!(out.contains("✓ fix: add --no-fast-math to flux.f"), "{out}");
     // free form without --implicit-interface: the traced build adds it
     let d = tmp("lfortran_f90");
-    copy_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/lorenz"), &d);
+    // one file: LFortran --fast inlines rk4 into the main program
+    let ex = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/lorenz");
+    let src = ["lorenz_m.f90", "main.f90"].map(|f| std::fs::read_to_string(ex.join(f)).unwrap()).join("\n");
+    std::fs::write(d.join("lorenz.f90"), src).unwrap();
     let toml = format!(
         r#"[project]
 name = "lorenz-lf"
-sources = ["lorenz_m.f90", "main.f90"]
+sources = ["lorenz.f90"]
 outputs = ["stdout"]
 
 [[build]]
