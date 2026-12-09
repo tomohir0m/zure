@@ -7,7 +7,7 @@ jobs:
   zure:
     runs-on: ubuntu-latest
     env:
-      ZURE: v0.0.6
+      ZURE: v0.0.6b
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y gfortran

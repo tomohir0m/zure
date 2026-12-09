@@ -1,6 +1,6 @@
 [package]
 name = "zure"
-version = "0.0.6"
+version = "0.0.6+b"
 edition = "2021"
 description = "Forensic numerical drift detector for Fortran"
 license = "Apache-2.0"
