@@ -1696,6 +1696,16 @@ pub fn emit(form: Form, label: Option<&str>, text: &str) -> Vec<String> {
     }
 }
 
+/// Expressions for SIZE and STORAGE_SIZE. A logical is traced as MERGE(1,0,x): its element
+/// size is that of a default integer, and ifx rejects MERGE of an INTENT(OUT) dummy there.
+fn sizes(t: &TVar) -> (&str, &str) {
+    let e = t.expr.as_str();
+    match e.strip_prefix("MERGE(1,0,").and_then(|r| r.strip_suffix(')')) {
+        Some(x) if t.code == 4 => (x, "1"),
+        _ => (e, e),
+    }
+}
+
 fn trace_block(form: Form, unit: &str, tag: char, vars: &[TVar]) -> Vec<String> {
     let mut v = emit(form, None, &format!("CALL ZZRTB('{unit}','{tag}')"));
     if vars.is_empty() {
@@ -1707,9 +1717,10 @@ fn trace_block(form: Form, unit: &str, tag: char, vars: &[TVar]) -> Vec<String> 
             v.extend(emit(form, None, &format!("IF({g})THEN")));
         }
         let e = &t.expr;
-        let n = if t.array { format!("SIZE({e})") } else { "1".into() };
+        let (base, ss) = sizes(t);
+        let n = if t.array { format!("SIZE({base})") } else { "1".into() };
         // INTEGER*4 args: callers and runtime may differ in default integer size
-        v.extend(emit(form, None, &format!("CALL ZZRTV('{}',{}_ZZRTK,INT({n},ZZRTK),INT(STORAGE_SIZE({e})/8,ZZRTK))", t.label, t.code)));
+        v.extend(emit(form, None, &format!("CALL ZZRTV('{}',{}_ZZRTK,INT({n},ZZRTK),INT(STORAGE_SIZE({ss})/8,ZZRTK))", t.label, t.code)));
         v.extend(emit(form, None, "IF(ZZRTON.EQ.2)THEN"));
         v.extend(emit(form, None, &format!("WRITE(ZZRTLU){e}")));
         v.extend(emit(form, None, "ELSE"));
@@ -1727,6 +1738,7 @@ fn trace_block(form: Form, unit: &str, tag: char, vars: &[TVar]) -> Vec<String> 
 /// integer/logical hash bytes. Large named arrays are hashed slab by slab to bound the copy.
 fn digest(form: Form, t: &TVar) -> Vec<String> {
     let e = &t.expr;
+    let (base, ss) = sizes(t);
     let real = matches!(t.code, 1 | 3);
     let (rt, mold, unit) = if real { ("ZZRTD", "ZZRTW", 32) } else { ("ZZRTC", "ZZRTY", 8) };
     let k = match t.code {
@@ -1736,14 +1748,14 @@ fn digest(form: Form, t: &TVar) -> Vec<String> {
     };
     // explicit SIZE: LFortran sizes an array-mold TRANSFER wrongly without it
     let call = |src: &str, cnt: &str, mode: u8| {
-        let n = format!("INT({cnt}*(STORAGE_SIZE({e})/{unit}),ZZRTK)");
+        let n = format!("INT({cnt}*(STORAGE_SIZE({ss})/{unit}),ZZRTK)");
         format!("CALL {rt}(TRANSFER({src},{mold},{n}),{n}{k},{mode}_ZZRTK)")
     };
     let rank = t.dims.as_deref().map(|d| split_top(d, b',').len()).unwrap_or(0);
     let named = t.array && (1..=9).contains(&rank) && e.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_');
     if !named {
         // array constructor: contiguous copy (TRANSFER on strided sections is unreliable)
-        let (src, n) = if t.array { (format!("(/{e}/)"), format!("SIZE({e})")) } else { (e.clone(), "1".into()) };
+        let (src, n) = if t.array { (format!("(/{e}/)"), format!("SIZE({base})")) } else { (e.clone(), "1".into()) };
         return emit(form, None, &call(&src, &n, 3));
     }
     // nested blocks over every dimension; each chunk <= 65536 elements, copied via (/ /)
@@ -2803,7 +2815,7 @@ end module m
         let (t, _) = run(src, Form::Fixed(72));
         assert!(t.contains("      GOTO 99999\n      ENTRY B(X)\n      CALL ZZRTB('B','E')"), "{t}");
         assert!(t.contains("      IF(ZZRTLU.NE.0)ZZRTEN=1\n99999 CONTINUE"), "{t}");
-        assert!(t.contains("'/C/OK',4_ZZRTK,INT(1,ZZRTK),INT(STORAGE_SIZE(MERGE(1,0,OK))/8,ZZRTK))"));
+        assert!(t.contains("'/C/OK',4_ZZRTK,INT(1,ZZRTK),INT(STORAGE_SIZE(1)/8,ZZRTK))"));
         assert!(!t.contains("RETURN \n      IF(ZZRTEN.EQ.0)THEN\n      CALL ZZRTB('A','X')\n      ENTRY"), "no dead exit after RETURN");
         // exit dispatches on the entry used
         assert!(t.contains("ELSE IF(ZZRTEN.EQ.1)THEN\n      CALL ZZRTB('B','X')"), "{t}");
