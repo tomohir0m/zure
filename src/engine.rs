@@ -811,7 +811,7 @@ pub fn locate(cfg: &Config, target: &str, sink: &Sink) -> Result<LocateReport> {
     let culprit: Vec<bool> = cx.files.iter().map(|s| rep.files.contains(&rel(cfg, s))).collect();
     let mixed = same && !cx.external() && !rep.files.is_empty();
     // None: nothing could be instrumented (why)
-    let run_stage = |instr: &[bool], tag: &str| -> Result<std::result::Result<(TraceResult, RunData, usize), String>> {
+    let run_stage = |instr: &[bool], tag: &str, mixed: bool| -> Result<std::result::Result<(TraceResult, RunData, usize), String>> {
         let d = ldir.join(tag);
         let bflags: Vec<Vec<String>> = vec![bb.flags.clone(); n];
         let base = traced_exe(&cx, bb, instr, &bflags, &bb.flags, &d.join("bexe"), None)?;
@@ -837,7 +837,14 @@ pub fn locate(cfg: &Config, target: &str, sink: &Sink) -> Result<LocateReport> {
     let instr: Vec<bool> = (0..n).map(|i| rep.files.is_empty() || culprit[i]).collect();
     let mut tr = TraceResult::default();
     let mut boundary = false;
-    let traced = match run_stage(&instr, "trace")? {
+    let mut first_try = run_stage(&instr, "trace", mixed)?;
+    let all = first_try.is_err() && instr.iter().any(|x| !x);
+    if all {
+        // e.g. procedures of another file inlined into the culprit (LFortran keeps module bodies in .mod)
+        log("nothing to trace in the culprit files; tracing all files with the target's flags".into());
+        first_try = run_stage(&vec![true; n], "trace_all", false)?;
+    }
+    let traced = match first_try {
         Err(why) => {
             log(why.clone());
             rep.trace_note = Some(why);
@@ -848,9 +855,9 @@ pub fn locate(cfg: &Config, target: &str, sink: &Sink) -> Result<LocateReport> {
             log(format!("instrumented {nu} units"));
             if verdict == Verdict::Zure && !is_zure(&tdata) {
                 let others: Vec<bool> = culprit.iter().map(|c| !c).collect();
-                if mixed && others.iter().any(|&x| x) {
+                if mixed && !all && others.iter().any(|&x| x) {
                     log("zure vanished under instrumentation; retrying with culprit files untouched".into());
-                    match run_stage(&others, "trace_boundary")? {
+                    match run_stage(&others, "trace_boundary", mixed)? {
                         Ok((tr2, tdata2, _)) if is_zure(&tdata2) => {
                             tr = tr2;
                             boundary = true;
@@ -872,6 +879,13 @@ pub fn locate(cfg: &Config, target: &str, sink: &Sink) -> Result<LocateReport> {
             true
         }
     };
+    if all && traced {
+        let why = format!("no procedure to trace in {}: traced all files (procedures of other files may be inlined there)", rep.files.join(", "));
+        rep.trace_note = Some(match rep.trace_note.take() {
+            Some(t) => format!("{why}; {t}"),
+            None => why,
+        });
+    }
 
     // ---- stage 3: loops inside the culprit routine
     let inside = |h: &Option<Hit>| h.as_ref().filter(|h| h.at == "exit" && h.where_.starts_with("inside")).cloned();
