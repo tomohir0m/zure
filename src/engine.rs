@@ -39,6 +39,7 @@ pub struct Results {
     pub baseline: String,
     pub tol: Option<Tol>,
     pub noise_runs: usize,
+    #[serde(with = "crate::compare::jf64")]
     pub noise_max: f64,
     pub noise_warn: Vec<String>,
     pub builds: Vec<BuildResult>,
@@ -109,7 +110,8 @@ struct Cx<'a> {
 impl<'a> Cx<'a> {
     /// Context of build `g`'s sources, shared by every build with the same sources.
     fn new(cfg: &'a Config, g: usize) -> Result<Self> {
-        let all: Vec<String> = cfg.builds.iter().flat_map(|b| b.flags.iter().cloned()).collect();
+        let all: Vec<String> =
+            cfg.builds.iter().enumerate().filter(|(j, _)| cfg.same_sources(*j, g)).flat_map(|(_, b)| b.flags.iter().cloned()).collect();
         let width = fortran::fixed_width(&all);
         let srcs = cfg.sources_of(g)?;
         let mut incs = cfg.include_dirs_of(g);
@@ -515,7 +517,7 @@ fn trace_pair(
     let cfg = cx.cfg;
     let lc = &cfg.locate;
     let tol = Tol::from_cfg(&cfg.compare);
-    let (from, lim, dlim) = if lc.digest {
+    let (from, lim, dlim, first_digest) = if lc.digest {
         sink(Ev::Log("  digest pass".into()));
         let (_, bt) = trace_run(cfg, base.0, &dir.join("base1"), &base.1.env, NEVER, 0, lc.trace_limit as i64)?;
         let (tdata1, tt) = trace_run(cfg, tgt.0, &dir.join("target1"), &tgt.1.env, NEVER, 0, lc.trace_limit as i64)?;
@@ -524,11 +526,7 @@ fn trace_pair(
             Some(k) => {
                 sink(Ev::Log(format!("  first digest mismatch at record {k}; full pass")));
                 // headers only before k; loose pairing skips records, so each trace has its own number
-                let ks = match m {
-                    trace::Match::Strict => (k, k),
-                    trace::Match::Loose(_) => trace::raw_records(&bt, &tt, lc.rank, k, m)?.unwrap_or((k, k)),
-                };
-                (ks, lc.window, -1)
+                (sc.first_raw.unwrap_or((k, k)), lc.window, -1, Some(k))
             }
             None => {
                 let res = TraceResult { records: sc.records, divergence: sc.divergence, truncated: sc.truncated, ..Default::default() };
@@ -536,14 +534,12 @@ fn trace_pair(
             }
         }
     } else {
-        ((1, 1), lc.trace_limit, 0)
+        ((1, 1), lc.trace_limit, 0, None)
     };
     let (_, bt) = trace_run(cfg, base.0, &dir.join("base2"), &base.1.env, from.0, lim, dlim)?;
     let (tdata, tt) = trace_run(cfg, tgt.0, &dir.join("target2"), &tgt.1.env, from.1, lim, dlim)?;
     let mut r = trace::compare_m(&bt, &tt, lc.rank, units, lc.ulp_tol, &tol, m)?;
-    if lc.digest {
-        r.first_digest = Some(from.0);
-    }
+    r.first_digest = first_digest;
     Ok((r, tdata))
 }
 
@@ -655,7 +651,8 @@ fn locate_rewrite(cx: &Cx, cxt: &Cx, (bb, tb): (&Build, &Build), ldir: &Path, re
     }
     let units: HashMap<String, UnitInfo> = base.units.iter().map(|u| (u.name.clone(), u.clone())).collect();
     let (tr, _) = trace_pair(cx, (&base.exe, bb), (&tgt.exe, tb), &d, &units, sink, &trace::Match::Loose(common))?;
-    if tr.first_diff.is_none() && tr.divergence.is_none() {
+    let agree = tr.first_diff.is_none() && tr.first_significant.is_none() && tr.divergence.is_none();
+    if agree && rep.verdict != Verdict::Identical && !tr.truncated {
         rep.trace_note = Some("the routines in both agree: the difference comes from routines in only one of them or the main program".into());
     }
     rep.trace = Some(tr);
@@ -1145,7 +1142,7 @@ pub fn diff_records(cfg: &Config, a: &Path, b: &Path, loose: bool) -> Result<(St
             let sc = trace::digest_scan_m(&ta, &tb, rank, &m)?;
             match sc.first {
                 Some(k) => {
-                    let raw = trace::raw_records(&ta, &tb, rank, k, &m)?;
+                    let raw = sc.first_raw;
                     j["first_difference"] = json!({ "record": k, "from_a": raw.map_or(k, |r| r.0), "from_b": raw.map_or(k, |r| r.1) });
                     if let Some(at) = trace::describe(&ta, &tb, rank, k, &m)? {
                         let fd = &mut j["first_difference"];
@@ -1185,6 +1182,9 @@ pub fn diff_records(cfg: &Config, a: &Path, b: &Path, loose: bool) -> Result<(St
             let units: HashMap<String, UnitInfo> = ma.units.iter().map(|u| (u.name.clone(), u.clone())).collect();
             let r = trace::compare_m(&ta, &tb, rank, &units, cfg.locate.ulp_tol, &tol, &m)?;
             s += &crate::report::trace_text(&r);
+            if r.full == 0 && r.divergence.is_none() {
+                let _ = writeln!(s, "warning: no records compared with values: the --from records of A and B do not overlap");
+            }
             j["trace"] = json!(r);
         }
     }

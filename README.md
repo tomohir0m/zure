@@ -43,7 +43,7 @@ zure record "ifort -O2" -o rec_old   # instrumented run, outputs and trace store
 zure diff rec_old rec_new            # compare two records (exit code 1 if ZURE)
 ```
 
-`run`, `locate` and `diff` take `--json` to print their results as JSON on stdout (progress stays on stderr), for scripts, CI and coding agents.
+`run`, `locate` and `diff` take `--json` to print their results as JSON on stdout (progress stays on stderr), for scripts, CI and coding agents. Non-finite values are written as the strings `"NaN"`, `"Infinity"` and `"-Infinity"`.
 
 ```
 $ zure run
@@ -111,7 +111,7 @@ for values, record A again with --from 3 and B with --from 5, and diff those rec
 
 The same works within one `zure.toml`: give the rewrite its own `sources` in a `[[build]]` (above). `zure run` compares its outputs with the baseline, and `zure locate rewrite` traces both codes and reports the first routine that differs; with different sources the file search, loop search and fix flags are skipped.
 
-Only subroutines and functions found in both are compared; new helpers and removed routines are skipped. Variables are matched by name, type and size: a COMMON variable matches a module variable of the same name, and function results match whatever their names. Variables found in only one of them are ignored. Renamed routines or arguments, and arrays whose recorded size changed (assumed-size to assumed-shape), are not matched.
+Only subroutines and functions found in both are compared; new helpers and removed routines are skipped. Variables are matched by name, type, kind and size: a COMMON variable matches a module variable of the same name, and function results match whatever their names. Variables found in only one of them are ignored. Renamed routines or arguments, variables whose kind changed (`INTEGER(4)` to `INTEGER(8)`), and arrays whose recorded size changed (assumed-size to assumed-shape), are not matched.
 
 ## Configuration
 
