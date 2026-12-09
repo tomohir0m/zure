@@ -349,6 +349,18 @@ fn sync_tree(src: &Path, dst: &Path, base: &Path, pats: &[glob::Pattern], dirty:
     Ok(())
 }
 
+/// fpm.toml of an fpm package allowing implicit interfaces: the trace calls are external
+/// procedures without one, which fpm makes an error by default (`-Werror=implicit-interface`).
+fn fpm_implicit_external(tree: &Path) -> Option<(String, String)> {
+    let mut t: toml::Table = fs::read_to_string(tree.join("fpm.toml")).ok()?.parse().ok()?;
+    let f = t.entry("fortran").or_insert_with(|| toml::Value::Table(Default::default())).as_table_mut()?;
+    if f.get("implicit-external").and_then(|v| v.as_bool()) == Some(true) {
+        return None;
+    }
+    f.insert("implicit-external".into(), toml::Value::Boolean(true));
+    Some(("fpm.toml".into(), toml::to_string(&t).ok()?))
+}
+
 /// Build with the project's own build system in a synced copy of the tree.
 /// `replace` overrides files (relative path -> contents).
 pub fn external_build(
@@ -364,8 +376,12 @@ pub fn external_build(
     let list = dir.join("replaced");
     let dirty = fs::read_to_string(&list).unwrap_or_default().lines().map(String::from).collect();
     sync_tree(&cfg.root, &tree, &cfg.root, &pats, &dirty)?;
+    let mut replace = replace.to_vec();
+    if !replace.is_empty() {
+        replace.extend(fpm_implicit_external(&tree));
+    }
     let mut names = String::new();
-    for (rel, text) in replace {
+    for (rel, text) in &replace {
         let p = tree.join(rel);
         if fs::read(&p).ok().as_deref() != Some(text.as_bytes()) {
             fs::write(&p, text)?;
@@ -608,6 +624,22 @@ pub fn read_outputs(cfg: &Config, run_dir: &Path) -> Result<RunData> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fpm_manifest_for_traces() {
+        let d = std::env::temp_dir().join(format!("zure_fpmie_{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        assert!(fpm_implicit_external(&d).is_none());
+        fs::write(d.join("fpm.toml"), "name = \"p\"\n[fortran]\nimplicit-typing = false\n").unwrap();
+        let (f, t) = fpm_implicit_external(&d).unwrap();
+        let v: toml::Table = t.parse().unwrap();
+        assert_eq!(f, "fpm.toml");
+        assert_eq!((v["name"].as_str(), v["fortran"]["implicit-typing"].as_bool()), (Some("p"), Some(false)));
+        assert_eq!(v["fortran"]["implicit-external"].as_bool(), Some(true));
+        fs::write(d.join("fpm.toml"), t).unwrap();
+        assert!(fpm_implicit_external(&d).is_none());
+        fs::remove_dir_all(&d).ok();
+    }
 
     #[test]
     fn split() {

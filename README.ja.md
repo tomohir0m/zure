@@ -126,7 +126,7 @@ assumed_size = true                  # V(*) を v(:) に書き換えた配列: �
 
 ### fpm パッケージ
 
-`fpm.toml` があるディレクトリで `zure init` を実行すると、パッケージの構成を読み取ります。対象は、ライブラリのソース（`src/` または `library.source-dir` 以下を再帰的に）、最初のプログラム（`[[executable]]` または `app/`）、`include-dir`、`build.link` です。依存パッケージがなければ zure がソースを直接コンパイルするので、`zure locate` のファイル探索も使えます。依存パッケージがあれば `build = "fpm install --prefix zure-bin"` を書き出し、各ビルドのコンパイラとフラグは `FPM_FC` / `FPM_FFLAGS` で fpm に渡します。
+`fpm.toml` があるディレクトリで `zure init` を実行すると、パッケージの構成を読み取ります。対象は、ライブラリのソース（`src/` または `library.source-dir` 以下を再帰的に）、最初のプログラム（`[[executable]]` または `app/`）、`include-dir`、`build.link` です。依存パッケージがなければ zure がソースを直接コンパイルするので、`zure locate` のファイル探索も使えます。依存パッケージがあれば `build = "fpm install --prefix zure-bin"` を書き出し、各ビルドのコンパイラとフラグは `FPM_FC` / `FPM_FFLAGS` で fpm に渡します。トレース用のビルドでは、記録用の呼び出しに明示的なインターフェースがないため、コピーした `fpm.toml` に `[fortran] implicit-external = true` を設定します。
 
 ### GitHub Actions
 

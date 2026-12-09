@@ -126,7 +126,7 @@ An assumed-size array records only its first `locate.assumed_size` elements, so 
 
 ### fpm packages
 
-In a directory with `fpm.toml`, `zure init` reads the package: the library sources (`src/` or `library.source-dir`, recursively), the first program (`[[executable]]` or `app/`), `include-dir` and `build.link`. Without dependencies zure compiles the sources itself, so `zure locate` can search files; with dependencies it writes `build = "fpm install --prefix zure-bin"`, and fpm takes each build's compiler and flags from `FPM_FC` / `FPM_FFLAGS`.
+In a directory with `fpm.toml`, `zure init` reads the package: the library sources (`src/` or `library.source-dir`, recursively), the first program (`[[executable]]` or `app/`), `include-dir` and `build.link`. Without dependencies zure compiles the sources itself, so `zure locate` can search files; with dependencies it writes `build = "fpm install --prefix zure-bin"`, and fpm takes each build's compiler and flags from `FPM_FC` / `FPM_FFLAGS`. For traced builds the copy of `fpm.toml` gets `[fortran] implicit-external = true`, as the trace calls have no explicit interface.
 
 ### GitHub Actions
 
