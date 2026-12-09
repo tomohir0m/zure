@@ -98,7 +98,11 @@ fn growth_text(g: &Growth) -> Option<String> {
     };
     // both ends on the same scale as the sparkline
     let range = match Some(g.first).filter(|f| *f > 0.0).or(nz().next()) {
-        Some(f) => format!("  rel {} → {},", sci(f), sci(nz().fold(0.0f64, f64::max))),
+        Some(f) => {
+            // a span with NaN or Inf may also hold the first finite difference
+            let peak = if g.rel.iter().any(|v| v.is_infinite()) { "inf".into() } else { sci(nz().fold(f, f64::max)) };
+            format!("  rel {} → {peak},", sci(f))
+        }
         None => ",".into(),
     };
     Some(format!("growth: {}{range} records {}–{}\n  {what}", sparkline(g), g.from, g.to))
@@ -314,5 +318,8 @@ mod tests {
         assert_eq!(decades(1.2), "1 decade");
         let t = growth_text(&Growth { from: 2, to: 4, rel: vec![f64::INFINITY], first: 0.0, shape: Some(Shape::NonFinite { record: 2 }) }).unwrap();
         assert!(t.starts_with("growth: ×, records 2–4"), "{t}");
+        // the first finite difference and the NaN in one span
+        let t = growth_text(&Growth { from: 2, to: 4, rel: vec![f64::INFINITY], first: 8.9e-16, shape: Some(Shape::NonFinite { record: 2 }) }).unwrap();
+        assert!(t.contains("rel 8.9e-16 → inf,"), "{t}");
     }
 }

@@ -284,7 +284,7 @@ fn record_rel(a: &Event, b: &Event, ulp_tol: u64, f32: bool) -> f64 {
                 if e.ulp <= ulp_tol {
                     continue;
                 }
-                if p.is_finite() != q.is_finite() {
+                if !p.is_finite() || !q.is_finite() {
                     return f64::INFINITY;
                 }
                 let r = e.abs / scale;
@@ -1253,6 +1253,10 @@ mod tests {
         assert_eq!(record_rel(&ev(vec![fv("A", &[0.0])]), &ev(vec![fv("A", &[2.0])]), 0, false), 1.0);
         assert_eq!(record_rel(&ev(vec![fv("A", &[1.0])]), &ev(vec![fv("A", &[f64::NAN])]), 0, false), f64::INFINITY);
         assert_eq!(record_rel(&ev(vec![fv("A", &[f64::NAN])]), &ev(vec![fv("A", &[f64::NAN])]), 0, false), 0.0);
+        assert_eq!(record_rel(&ev(vec![fv("A", &[f64::INFINITY])]), &ev(vec![fv("A", &[f64::INFINITY])]), 0, false), 0.0);
+        for (p, q) in [(f64::INFINITY, f64::NEG_INFINITY), (f64::INFINITY, f64::NAN)] {
+            assert_eq!(record_rel(&ev(vec![fv("A", &[p])]), &ev(vec![fv("A", &[q])]), 0, false), f64::INFINITY, "{p} {q}");
+        }
     }
 
     #[test]
