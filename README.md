@@ -43,6 +43,8 @@ zure record "ifort -O2" -o rec_old   # instrumented run, outputs and trace store
 zure diff rec_old rec_new            # compare two records (exit code 1 if ZURE)
 ```
 
+`run`, `locate` and `diff` take `--json` to print their results as JSON on stdout (progress stays on stderr), for scripts, CI and coding agents.
+
 ```
 $ zure run
 build           max_rel_err    max_ulp  verdict

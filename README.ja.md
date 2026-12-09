@@ -43,6 +43,8 @@ zure record "ifort -O2" -o rec_old   # 計装して実行し、出力とトレ�
 zure diff rec_old rec_new            # 2つの記録を比較（ZURE なら終了コード 1）
 ```
 
+`run`・`locate`・`diff` に `--json` を付けると、結果を JSON で標準出力に出します（進行状況は標準エラー出力）。スクリプトや CI、コーディングエージェントから使えます。
+
 ```
 $ zure run
 build           max_rel_err    max_ulp  verdict

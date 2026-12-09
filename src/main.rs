@@ -33,9 +33,17 @@ enum Cmd {
     Run {
         #[arg(short, long)]
         quiet: bool,
+        /// Print the results as JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Find where a build starts to drift from the baseline
-    Locate { build: String },
+    Locate {
+        build: String,
+        /// Print the report as JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Build a target instrumented, run it and store outputs and trace (for `zure diff`)
     Record {
         build: String,
@@ -54,6 +62,9 @@ enum Cmd {
         /// routines both have, variables matched by name
         #[arg(long)]
         loose: bool,
+        /// Print the comparison as JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Write a Markdown report from the last results
     Report {
@@ -128,17 +139,25 @@ fn real_main() -> Result<()> {
             Ok(())
         }
         Cmd::Tui => tui::run(Config::load(&cli.config)?),
-        Cmd::Run { quiet } => {
+        Cmd::Run { quiet, json } => {
             let cfg = Config::load(&cli.config)?;
             let r = engine::run_all(&cfg, &stderr_sink(quiet))?;
-            print!("{}", report::table(&r));
+            if json {
+                println!("{}", serde_json::to_string_pretty(&r)?);
+            } else {
+                print!("{}", report::table(&r));
+            }
             let bad = r.builds.iter().any(|b| matches!(b.verdict, compare::Verdict::Zure | compare::Verdict::Failed));
             std::process::exit(if bad { 1 } else { 0 });
         }
-        Cmd::Locate { build } => {
+        Cmd::Locate { build, json } => {
             let cfg = Config::load(&cli.config)?;
             let r = engine::locate(&cfg, &build, &stderr_sink(false))?;
-            print!("{}", report::locate_text(&r));
+            if json {
+                println!("{}", serde_json::to_string_pretty(&r)?);
+            } else {
+                print!("{}", report::locate_text(&r));
+            }
             Ok(())
         }
         Cmd::Record { build, out, from } => {
@@ -147,10 +166,14 @@ fn real_main() -> Result<()> {
             println!("{}", d.display());
             Ok(())
         }
-        Cmd::Diff { a, b, loose } => {
+        Cmd::Diff { a, b, loose, json } => {
             let cfg = Config::load(&cli.config)?;
-            let (text, bad) = engine::diff_records(&cfg, &a, &b, loose)?;
-            print!("{text}");
+            let (text, bad, j) = engine::diff_records(&cfg, &a, &b, loose)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&j)?);
+            } else {
+                print!("{text}");
+            }
             std::process::exit(if bad { 1 } else { 0 });
         }
         Cmd::Report { output } => {

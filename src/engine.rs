@@ -1083,10 +1083,14 @@ fn manifest(dir: &Path) -> Result<Manifest> {
 /// Compare two records (outputs and traces). Returns the text and whether they drift.
 /// `loose`: the records come from different sources (e.g. a FORTRAN 77 code and its
 /// rewrite): only units recorded in both are compared, variables matched by name.
-pub fn diff_records(cfg: &Config, a: &Path, b: &Path, loose: bool) -> Result<(String, bool)> {
+/// Returns the text, whether the outputs drift, and the same as JSON.
+pub fn diff_records(cfg: &Config, a: &Path, b: &Path, loose: bool) -> Result<(String, bool, serde_json::Value)> {
+    use serde_json::json;
     use std::fmt::Write as _;
     let (ma, mb) = (manifest(a)?, manifest(b)?);
     let mut s = String::new();
+    let side = |m: &Manifest| json!({ "build": m.build, "compiler": m.compiler_version.lines().next().unwrap_or(&m.compiler), "host": m.host, "from": m.from });
+    let mut j = json!({ "a": side(&ma), "b": side(&mb), "loose": loose });
     for (k, m) in [("A (reference)", &ma), ("B", &mb)] {
         let host = if m.host.is_empty() { String::new() } else { format!(" on {}", m.host) };
         let _ = writeln!(s, "{k}: {} ({}){host}", m.build, m.compiler_version.lines().next().unwrap_or(&m.compiler));
@@ -1107,6 +1111,7 @@ pub fn diff_records(cfg: &Config, a: &Path, b: &Path, loose: bool) -> Result<(St
             if !o.is_empty() {
                 let _ = writeln!(s, "  only in {k} (skipped): {o}");
             }
+            j[format!("only_in_{}", k.to_ascii_lowercase())] = json!(o.split(", ").filter(|x| !x.is_empty()).collect::<Vec<_>>());
         }
         trace::Match::Loose(ua.intersection(&ub).map(|x| x.to_string()).collect())
     } else {
@@ -1132,6 +1137,7 @@ pub fn diff_records(cfg: &Config, a: &Path, b: &Path, loose: bool) -> Result<(St
         d.n_differ,
         d.n_values
     );
+    j["outputs"] = json!({ "verdict": v, "diff": d });
     let (ta, tb) = (a.join("run").join("zure.trace"), b.join("run").join("zure.trace"));
     let rank = cfg.locate.rank;
     match ma.from {
@@ -1139,14 +1145,21 @@ pub fn diff_records(cfg: &Config, a: &Path, b: &Path, loose: bool) -> Result<(St
             let sc = trace::digest_scan_m(&ta, &tb, rank, &m)?;
             match sc.first {
                 Some(k) => {
+                    let raw = trace::raw_records(&ta, &tb, rank, k, &m)?;
+                    j["first_difference"] = json!({ "record": k, "from_a": raw.map_or(k, |r| r.0), "from_b": raw.map_or(k, |r| r.1) });
                     if let Some(at) = trace::describe(&ta, &tb, rank, k, &m)? {
+                        let fd = &mut j["first_difference"];
+                        fd["unit"] = json!(at.unit);
+                        fd["call"] = json!(at.call);
+                        fd["at"] = json!(at.at);
+                        fd["variables"] = json!(at.vars);
                         let file = ma.units.iter().find(|u| u.name == at.unit).map(|u| format!("{}, ", u.file)).unwrap_or_default();
                         let _ = writeln!(s, "→ first difference: record {k}: {file}subroutine {} (call #{}, {})", at.unit, at.call, at.at);
                         if !at.vars.is_empty() {
                             let _ = writeln!(s, "  variables: {}", at.vars.join(", "));
                         }
                     }
-                    match (&m, trace::raw_records(&ta, &tb, rank, k, &m)?) {
+                    match (&m, raw) {
                         (trace::Match::Loose(_), Some((x, y))) => {
                             let _ = writeln!(s, "for values, record A again with --from {x} and B with --from {y}, and diff those records with --loose");
                         }
@@ -1159,20 +1172,24 @@ pub fn diff_records(cfg: &Config, a: &Path, b: &Path, loose: bool) -> Result<(St
                     let _ = writeln!(s, "traces identical ({} records)", sc.records);
                 }
             }
-            if let Some(d) = sc.divergence {
+            if let Some(d) = &sc.divergence {
                 let _ = writeln!(s, "control flow: {d}");
             }
             if sc.truncated {
                 let _ = writeln!(s, "(trace truncated at locate.trace_limit)");
             }
+            j["divergence"] = json!(sc.divergence);
+            j["truncated"] = json!(sc.truncated);
         }
         Some(_) => {
             let units: HashMap<String, UnitInfo> = ma.units.iter().map(|u| (u.name.clone(), u.clone())).collect();
             let r = trace::compare_m(&ta, &tb, rank, &units, cfg.locate.ulp_tol, &tol, &m)?;
             s += &crate::report::trace_text(&r);
+            j["trace"] = json!(r);
         }
     }
-    Ok((s, v == Verdict::Zure))
+    j["zure"] = json!(v == Verdict::Zure);
+    Ok((s, v == Verdict::Zure, j))
 }
 
 #[cfg(test)]

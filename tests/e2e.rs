@@ -273,6 +273,12 @@ flags = [\"-O2\"]
     rec(&new, "b2", Some(&kb));
     let out = diff("a2", "b2", true);
     assert!(out.contains("subroutine ACC (call #1, exit)"), "{out}");
+    let o = zure().arg("diff").arg(old.join("a")).arg(new.join("b")).args(["--loose", "--json"]).current_dir(&old).output().unwrap();
+    let j: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(j["first_difference"]["unit"], "ACC");
+    assert_eq!((j["first_difference"]["from_a"].to_string(), j["first_difference"]["from_b"].to_string()), (ka, kb));
+    assert_eq!(j["only_in_b"][0], "HALVE");
+    assert_eq!(j["zure"], true);
 }
 
 /// One zure.toml: the FORTRAN 77 code as baseline, its rewrite as builds with own `sources`.
@@ -322,6 +328,11 @@ sources = ["new/prog.f90"]
     let out = sh(zure().args(["locate", "new"]).current_dir(&d));
     assert!(out.contains("different sources: file search skipped"), "{out}");
     assert!(out.contains("subroutine ACC (call #1, exit)") && out.contains("result ACC"), "{out}");
+    let j: serde_json::Value = serde_json::from_str(&sh(zure().args(["locate", "new", "--json"]).current_dir(&d))).unwrap();
+    assert_eq!(j["trace"]["first_significant"]["unit"], "ACC");
+    let o = zure().args(["run", "-q", "--json"]).current_dir(&d).output().unwrap();
+    let j: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(j["builds"][2]["verdict"], "Zure");
     // the same-source build is located as before
     let out = sh(zure().args(["locate", "f77-O2"]).current_dir(&d));
     assert!(!out.contains("different sources"), "{out}");
