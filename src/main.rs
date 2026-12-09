@@ -47,7 +47,14 @@ enum Cmd {
         from: Option<u64>,
     },
     /// Compare two records, e.g. made on different machines
-    Diff { a: PathBuf, b: PathBuf },
+    Diff {
+        a: PathBuf,
+        b: PathBuf,
+        /// Records of different sources (e.g. FORTRAN 77 and its rewrite): compare the
+        /// routines both have, variables matched by name
+        #[arg(long)]
+        loose: bool,
+    },
     /// Write a Markdown report from the last results
     Report {
         #[arg(short, long, default_value = "zure-report.md")]
@@ -140,9 +147,9 @@ fn real_main() -> Result<()> {
             println!("{}", d.display());
             Ok(())
         }
-        Cmd::Diff { a, b } => {
+        Cmd::Diff { a, b, loose } => {
             let cfg = Config::load(&cli.config)?;
-            let (text, bad) = engine::diff_records(&cfg, &a, &b)?;
+            let (text, bad) = engine::diff_records(&cfg, &a, &b, loose)?;
             print!("{text}");
             std::process::exit(if bad { 1 } else { 0 });
         }

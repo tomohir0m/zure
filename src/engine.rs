@@ -7,7 +7,7 @@ use crate::fortran::{self, Globals, Opts, UnitInfo};
 use crate::trace::{self, Hit, TraceResult};
 use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1004,7 +1004,9 @@ fn manifest(dir: &Path) -> Result<Manifest> {
 }
 
 /// Compare two records (outputs and traces). Returns the text and whether they drift.
-pub fn diff_records(cfg: &Config, a: &Path, b: &Path) -> Result<(String, bool)> {
+/// `loose`: the records come from different sources (e.g. a FORTRAN 77 code and its
+/// rewrite): only units recorded in both are compared, variables matched by name.
+pub fn diff_records(cfg: &Config, a: &Path, b: &Path, loose: bool) -> Result<(String, bool)> {
     use std::fmt::Write as _;
     let (ma, mb) = (manifest(a)?, manifest(b)?);
     let mut s = String::new();
@@ -1015,10 +1017,28 @@ pub fn diff_records(cfg: &Config, a: &Path, b: &Path) -> Result<(String, bool)> 
     if ma.zure != mb.zure {
         let _ = writeln!(s, "warning: recorded with zure {} and {}", ma.zure, mb.zure);
     }
-    if ma.source_hash != mb.source_hash {
-        let _ = writeln!(s, "warning: instrumented sources differ (sources or preprocessing); traces may not line up");
-    }
-    if ma.from != mb.from {
+    let m = if loose {
+        let ua: HashSet<&str> = ma.units.iter().map(|u| u.name.as_str()).collect();
+        let ub: HashSet<&str> = mb.units.iter().map(|u| u.name.as_str()).collect();
+        let only = |x: &HashSet<&str>, y: &HashSet<&str>| {
+            let mut v: Vec<&str> = x.difference(y).copied().collect();
+            v.sort();
+            v.join(", ")
+        };
+        let _ = writeln!(s, "loose: {} units in both", ua.intersection(&ub).count());
+        for (k, o) in [("A", only(&ua, &ub)), ("B", only(&ub, &ua))] {
+            if !o.is_empty() {
+                let _ = writeln!(s, "  only in {k} (skipped): {o}");
+            }
+        }
+        trace::Match::Loose(ua.intersection(&ub).map(|x| x.to_string()).collect())
+    } else {
+        if ma.source_hash != mb.source_hash {
+            let _ = writeln!(s, "warning: instrumented sources differ (sources or preprocessing); traces may not line up (try --loose)");
+        }
+        trace::Match::Strict
+    };
+    if (loose && ma.from.is_some() != mb.from.is_some()) || (!loose && ma.from != mb.from) {
         bail!("records differ in mode (digest / --from): record both the same way");
     }
     let tol = Tol::from_cfg(&cfg.compare);
@@ -1039,20 +1059,24 @@ pub fn diff_records(cfg: &Config, a: &Path, b: &Path) -> Result<(String, bool)> 
     let rank = cfg.locate.rank;
     match ma.from {
         None => {
-            let sc = trace::digest_scan(&ta, &tb, rank)?;
+            let sc = trace::digest_scan_m(&ta, &tb, rank, &m)?;
             match sc.first {
                 Some(k) => {
-                    if let Some(at) = trace::describe(&ta, &tb, rank, k)? {
+                    if let Some(at) = trace::describe(&ta, &tb, rank, k, &m)? {
                         let file = ma.units.iter().find(|u| u.name == at.unit).map(|u| format!("{}, ", u.file)).unwrap_or_default();
                         let _ = writeln!(s, "→ first difference: record {k}: {file}subroutine {} (call #{}, {})", at.unit, at.call, at.at);
                         if !at.vars.is_empty() {
                             let _ = writeln!(s, "  variables: {}", at.vars.join(", "));
                         }
                     }
-                    let _ = writeln!(
-                        s,
-                        "for values, record again on both machines with --from {k} and diff those records"
-                    );
+                    match (&m, trace::raw_records(&ta, &tb, rank, k, &m)?) {
+                        (trace::Match::Loose(_), Some((x, y))) => {
+                            let _ = writeln!(s, "for values, record A again with --from {x} and B with --from {y}, and diff those records with --loose");
+                        }
+                        _ => {
+                            let _ = writeln!(s, "for values, record again on both machines with --from {k} and diff those records");
+                        }
+                    }
                 }
                 None => {
                     let _ = writeln!(s, "traces identical ({} records)", sc.records);
@@ -1067,7 +1091,7 @@ pub fn diff_records(cfg: &Config, a: &Path, b: &Path) -> Result<(String, bool)> 
         }
         Some(_) => {
             let units: HashMap<String, UnitInfo> = ma.units.iter().map(|u| (u.name.clone(), u.clone())).collect();
-            let r = trace::compare(&ta, &tb, rank, &units, cfg.locate.ulp_tol, &tol)?;
+            let r = trace::compare_m(&ta, &tb, rank, &units, cfg.locate.ulp_tol, &tol, &m)?;
             s += &crate::report::trace_text(&r);
         }
     }

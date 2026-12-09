@@ -134,6 +134,147 @@ fn record_diff() {
     assert!(out.contains("→ first zure: flux.f, subroutine CALC_FLUX (call #3, exit)"), "{out}");
 }
 
+const F77_MAIN: &str = "      PROGRAM MAIN
+      DOUBLE PRECISION T, X(4)
+      COMMON /STATE/ T
+      INTEGER I
+      T = 0.0D0
+      DO 10 I = 1, 4
+         X(I) = DBLE(I)
+   10 CONTINUE
+      DO 20 I = 1, 3
+         CALL STEP(4, X)
+   20 CONTINUE
+      WRITE(*,'(4ES24.16)') X
+      WRITE(*,'(ES24.16)') T
+      END
+";
+
+const F77_CALC: &str = "      SUBROUTINE STEP(N, X)
+      INTEGER N, I
+      DOUBLE PRECISION X(N), T, ACC
+      COMMON /STATE/ T
+      DO 10 I = 1, N
+         X(I) = X(I) * 0.5D0 + 1.0D0
+   10 CONTINUE
+      T = T + ACC(N, X)
+      END
+
+      DOUBLE PRECISION FUNCTION ACC(N, X)
+      INTEGER N, I
+      DOUBLE PRECISION X(N)
+      ACC = 0.0D0
+      DO 10 I = 1, N
+         ACC = ACC + X(I)
+   10 CONTINUE
+      END
+";
+
+/// The rewrite: COMMON to a module, a new helper, a renamed function result, and a bug in ACC.
+const F90_ALL: &str = "module state_m
+  implicit none
+  integer, parameter :: dp = kind(1d0)
+  real(dp) :: t = 0
+contains
+  subroutine step(n, x)
+    integer, intent(in) :: n
+    real(dp), intent(inout) :: x(n)
+    call halve(n, x)
+    t = t + acc(n, x)
+  end subroutine
+  subroutine halve(n, x)
+    integer, intent(in) :: n
+    real(dp), intent(inout) :: x(n)
+    x = x * 0.5_dp + 1
+  end subroutine
+  function acc(n, x) result(s)
+    integer, intent(in) :: n
+    real(dp), intent(in) :: x(n)
+    real(dp) :: s
+    integer :: i
+    s = 0
+    do i = 2, n
+      s = s + x(i)
+    end do
+  end function
+end module
+
+program main
+  use state_m
+  implicit none
+  real(dp) :: x(4)
+  integer :: i
+  x = [(real(i, dp), i = 1, 4)]
+  do i = 1, 3
+    call step(4, x)
+  end do
+  write (*, '(4ES24.16)') x
+  write (*, '(ES24.16)') t
+end program
+";
+
+/// `zure diff --loose`: a FORTRAN 77 code and its rewrite, recorded separately.
+#[test]
+fn loose_rewrite() {
+    if fc().as_deref() != Some("gfortran") {
+        eprintln!("skipped: needs gfortran");
+        return;
+    }
+    let toml = |src: &str| format!("[project]
+name = \"p\"
+sources = [{src}]
+outputs = [\"stdout\"]
+
+[[build]]
+compiler = \"gfortran\"
+flags = [\"-O0\"]
+baseline = true
+
+[[build]]
+compiler = \"gfortran\"
+flags = [\"-O2\"]
+");
+    let old = tmp("loose_old");
+    std::fs::write(old.join("main.f"), F77_MAIN).unwrap();
+    std::fs::write(old.join("calc.f"), F77_CALC).unwrap();
+    std::fs::write(old.join("zure.toml"), toml("\"main.f\", \"calc.f\"")).unwrap();
+    let new = tmp("loose_new");
+    std::fs::write(new.join("prog.f90"), F90_ALL).unwrap();
+    std::fs::write(new.join("zure.toml"), toml("\"prog.f90\"")).unwrap();
+    let rec = |d: &Path, out: &str, from: Option<&str>| {
+        let mut c = zure();
+        c.args(["record", "gfortran -O0", "-o", out]).current_dir(d);
+        if let Some(k) = from {
+            c.args(["--from", k]);
+        }
+        sh(&mut c);
+    };
+    let diff = |a: &str, b: &str, loose: bool| {
+        let mut c = zure();
+        c.arg("diff").arg(old.join(a)).arg(new.join(b)).current_dir(&old);
+        if loose {
+            c.arg("--loose");
+        }
+        let o = c.output().unwrap();
+        assert_eq!(o.status.code(), Some(1), "drift expected");
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
+    rec(&old, "a", None);
+    rec(&new, "b", None);
+    let strict = diff("a", "b", false);
+    assert!(strict.contains("try --loose"), "{strict}");
+    let out = diff("a", "b", true);
+    assert!(out.contains("only in B (skipped): HALVE"), "{out}");
+    assert!(out.contains("subroutine ACC (call #1, exit)") && out.contains("result ACC"), "{out}");
+    let from = |k: &str| out.split(k).nth(1).and_then(|r| r.split_whitespace().next()).expect(&out).trim_end_matches(',').to_string();
+    let (ka, kb) = (from("record A again with --from "), from("B with --from "));
+    assert_ne!(ka, kb, "{out}");
+    rec(&old, "a2", Some(&ka));
+    rec(&new, "b2", Some(&kb));
+    let out = diff("a2", "b2", true);
+    assert!(out.contains("subroutine ACC (call #1, exit)"), "{out}");
+}
+
 /// `zure locate` with LFortran (`ZURE_TEST_LFORTRAN`, default `lfortran`). Not on Windows:
 /// LFortran writes stream files in text mode there.
 #[test]

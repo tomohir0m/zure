@@ -92,6 +92,23 @@ for values, record again on both machines with --from 1234 and diff those record
 
 最初の `diff` はダイジェストを比べ、ズレた呼び出しと変数を示します。`--from` を付けて記録し直すと値まで分かります。記録には `manifest.json` と `run/`（出力とトレース）があれば足ります。`build/` は `diff` には不要です。
 
+### 元のコードと書き換えたコードの比較
+
+書き換え（FORTRAN 77 からモダン Fortran への移行、リファクタリング）を確かめるには、旧コードと新コードをそれぞれの `zure.toml` で記録し、`--loose` で比較します。
+
+```sh
+zure record "gfortran -O0" -o rec_old      # 旧コードのディレクトリで
+zure record "gfortran -O0" -o rec_new      # 新コードのディレクトリで
+zure diff rec_old rec_new --loose
+loose: 2 units in both
+  only in B (skipped): HALVE
+→ first difference: record 3: calc.f, subroutine ACC (call #1, exit)
+  variables: result ACC
+for values, record A again with --from 3 and B with --from 5, and diff those records with --loose
+```
+
+両方にあるサブルーチンと関数だけを比較し、新しく足した補助ルーチンや削除したルーチンは飛ばします。変数は名前・型・要素数で対応付けます。COMMON 変数は同じ名前のモジュール変数と対応し、関数の戻り値は名前が違っても対応します。片方にしかない変数は無視します。名前を変えたルーチンや引数、記録される要素数が変わった配列（大きさ引継ぎ配列から形状引継ぎ配列への変更など）は対応付けられません。
+
 ## 設定
 
 ```toml
@@ -231,7 +248,7 @@ zure はプログラムが使う組み込み手続きや IEEE モジュールに
 - 分離モジュール手続きのうち `MODULE PROCEDURE` 形式の本体は計装しません
 - 入口で異なる入力引数がその後読まれる場合は、未初期化メモリであっても入口のズレとして報告します。トレース上でその呼び出しが出口に届かない場合（先に制御フローが分かれる場合）も同じです
 - `BLOCK` / `ASSOCIATE` / `SELECT` の中、OpenMP の並列領域（`parallel do` の結合形を除く）のループと、OpenACC を使うユニットはループ探索の対象外です。`#ifdef` を含むファイルの行番号は前処理後のソースの行です
-- `zure diff` は、同じソースで、バイト順の同じマシン同士の記録が対象です
+- `zure diff` は、同じソース（または `--loose`）で、バイト順の同じマシン同士の記録が対象です
 
 ## デモ
 
