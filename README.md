@@ -34,7 +34,7 @@ cargo install --path .
 ## Usage
 
 ```sh
-zure init           # create a zure.toml template
+zure init           # create a zure.toml template (from fpm.toml in an fpm package)
 zure                # TUI (r: run, l: locate, p: report, q: quit)
 zure run            # print the table (exit code 1 if any ZURE)
 zure locate "gfortran -O3fm"
@@ -122,7 +122,15 @@ vars = { "DGEFA:IPVT" = "piv", N = "n_rows" }   # in one routine, or in all
 assumed_size = true                  # V(*) rewritten as v(:): compare the elements both record
 ```
 
-An assumed-size array records only its first `locate.assumed_size` elements, so with `assumed_size = true` it is compared with the whole array on those elements, in the full-value pass only (digests cover different elements). Arrays whose size changed otherwise are not matched.
+An assumed-size array records only its first `locate.assumed_size` elements, so with `assumed_size = true` it is compared with the whole array on those elements, in the full-value pass only (digests cover different elements): when the digests agree, `zure locate` compares values from the start, and `zure diff --loose` suggests recording both with `--from 1`. Arrays whose size changed otherwise are not matched. A routine or variable of the rewrite that keeps the old name of a renamed one (a compatibility wrapper) is skipped.
+
+### fpm packages
+
+In a directory with `fpm.toml`, `zure init` reads the package: the library sources (`src/` or `library.source-dir`, recursively), the first program (`[[executable]]` or `app/`), `include-dir` and `build.link`. Without dependencies zure compiles the sources itself, so `zure locate` can search files; with dependencies it writes `build = "fpm install --prefix zure-bin"`, and fpm takes each build's compiler and flags from `FPM_FC` / `FPM_FFLAGS`. For traced builds the copy of `fpm.toml` gets `[fortran] implicit-external = true`, as the trace calls have no explicit interface.
+
+### GitHub Actions
+
+[examples/github-actions/zure.yml](examples/github-actions/zure.yml) runs `zure run --json` on every push and pull request, writes the table to the job summary with the `zure locate` report of each drifting build, keeps `zure.json` as an artifact, and fails the job on ZURE. Copy it to `.github/workflows/` next to `zure.toml`.
 
 ## Configuration
 
@@ -242,6 +250,12 @@ How values are compared, in outputs and in traces:
   - Drift at entry: the cause is a value computed earlier by the caller
   - A difference at entry in a variable is ignored if that variable matches at the same call's exit: the value was not used (output-only argument, uninitialized work array)
 - Both the first bit difference and the first point beyond tolerance are shown
+- Growth: after the first point beyond tolerance zure keeps reading the trace (up to a million more records) and shows how the difference grows as a log-scale sparkline of the largest difference in each span of records, relative to each variable's largest value (exits and loop records; entries hold uninitialized outputs). It tells a difference that grows steadily over many decades (rounding amplified: chaotic or ill-conditioned) from one that jumps at one point (a branch taken differently, a bug) and one that becomes NaN or Inf on one side (`×`):
+
+  ```
+  growth: ▁▁▁▁▁▁▁▁▁▁▂▂▂▂▂▂▃▃▃▃▄▄▄▄▄▅▅▅▅▅▆▆▆▆▆▇▇▇▇▇████████  rel 4.2e-16 → 2.0e0, records 7–50000
+    grows steadily over 16 decades: rounding amplified (chaotic or ill-conditioned)
+  ```
 - If instrumentation makes the drift vanish (a heisenbug from changed optimization), zure retries with the culprit files left uninstrumented and shows the drift at the calls into them
 - Loop search: when the drift arises inside a subroutine, a record is added after each top-level `DO` loop of it (block and labeled `DO`, shared terminators, after `!$omp end parallel do`), with the subroutine's variables and the locals assigned in its loops, plus one at entry. Only the culprit call is recorded in full; the loop reported is the first after which a differing value has changed, so unused inputs and uninitialized work arrays are not reported. Records sit outside loops, so loop vectorization is kept
 - Fix verification: the culprit files (or the culprit subroutine's file) are rebuilt with the target flags plus each candidate flag, the rest unchanged, and the program is run and judged. If no single flag works, all together are tried and reduced to the smallest working set by ddmin. If they do not help (several files drift together, or the caller is the cause) or the culprit file is unknown, the flags are tried on the whole build. With `project.build`, flags are added to the whole build. Candidates: gfortran `-ffp-contract=off`, `-fno-tree-vectorize` (and `-fno-associative-math`, `-fno-reciprocal-math`, `-fno-fast-math` with fast-math); flang `-ffp-contract=off`; ifx/ifort `-fp-model=precise`, `-no-fma`, `-no-vec`; nvfortran `-Mnofma`, `-Kieee`, `-Mnovect`; LFortran `--no-fast-math` (with `--fast`)

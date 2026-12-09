@@ -528,6 +528,11 @@ fn trace_pair(
                 // headers only before k; loose pairing skips records, so each trace has its own number
                 (sc.first_raw.unwrap_or((k, k)), lc.window, -1, Some(k))
             }
+            // digests skip assumed-size arrays paired with whole arrays: compare values
+            None if matches!(m, trace::Match::Loose(l) if l.prefix.is_some()) && sc.divergence.is_none() => {
+                sink(Ev::Log("  digests agree; full pass for assumed-size arrays".into()));
+                ((1, 1), lc.window, -1, None)
+            }
             None => {
                 let res = TraceResult { records: sc.records, divergence: sc.divergence, truncated: sc.truncated, ..Default::default() };
                 return Ok((res, tdata1));
@@ -644,7 +649,7 @@ fn locate_rewrite(cfg: &Config, cx: &Cx, cxt: &Cx, (bb, tb): (&Build, &Build), l
     let tgt = traced_exe(cxt, tb, &vec![true; nt], &vec![tb.flags.clone(); nt], &tb.flags, &d.join("texe"), None)?;
     let mut m = cfg.migration.loose(HashSet::new(), cfg.locate.assumed_size);
     let ua: HashSet<String> = base.units.iter().map(|u| u.name.clone()).collect();
-    m.common = tgt.units.iter().map(|u| m.unit(&u.name).to_string()).filter(|u| ua.contains(u)).collect();
+    m.common = tgt.units.iter().filter_map(|u| m.unit(&u.name)).filter(|u| ua.contains(*u)).map(String::from).collect();
     let common = &m.common;
     log(format!("instrumented {} and {} units, {} in both", base.units.len(), tgt.units.len(), common.len()));
     if common.is_empty() {
@@ -1101,18 +1106,23 @@ pub fn diff_records(cfg: &Config, a: &Path, b: &Path, loose: bool) -> Result<(St
         let mut lm = cfg.migration.loose(HashSet::new(), cfg.locate.assumed_size);
         let ua: HashSet<&str> = ma.units.iter().map(|u| u.name.as_str()).collect();
         // B's units by A's names
-        let ub: HashSet<&str> = mb.units.iter().map(|u| lm.unit(&u.name)).collect();
+        let ub: HashSet<&str> = mb.units.iter().filter_map(|u| lm.unit(&u.name)).collect();
         let only = |x: &HashSet<&str>, y: &HashSet<&str>, rn: bool| {
             let mut v: Vec<String> = x.difference(y).map(|u| if rn { cfg.migration.new_unit(u).unwrap_or(u.to_string()) } else { u.to_string() }).collect();
             v.sort();
             v.join(", ")
         };
         let common: HashSet<String> = ua.intersection(&ub).map(|x| x.to_string()).collect();
+        let mut kept: Vec<&str> = mb.units.iter().map(|u| u.name.as_str()).filter(|u| lm.unit(u).is_none()).collect();
+        kept.sort();
         let _ = writeln!(s, "loose: {} units in both", common.len());
         for (a, b) in &lm.units {
             if common.contains(b) {
                 let _ = writeln!(s, "  {b} (A) = {a} (B)");
             }
+        }
+        if !kept.is_empty() {
+            let _ = writeln!(s, "  in B under a renamed routine's old name (skipped): {}", kept.join(", "));
         }
         for (k, o) in [("A", only(&ua, &ub, false)), ("B", only(&ub, &ua, true))] {
             if !o.is_empty() {
@@ -1184,6 +1194,9 @@ pub fn diff_records(cfg: &Config, a: &Path, b: &Path, loose: bool) -> Result<(St
                 }
                 None => {
                     let _ = writeln!(s, "traces identical ({} records)", sc.records);
+                    if matches!(&m, trace::Match::Loose(l) if l.prefix.is_some()) {
+                        let _ = writeln!(s, "  digests skip assumed-size arrays paired with whole arrays: record both with --from 1 to compare their values");
+                    }
                 }
             }
             if let Some(d) = &sc.divergence {
@@ -1198,7 +1211,7 @@ pub fn diff_records(cfg: &Config, a: &Path, b: &Path, loose: bool) -> Result<(St
         Some(_) => {
             let units: HashMap<String, UnitInfo> = ma.units.iter().map(|u| (u.name.clone(), u.clone())).collect();
             let r = trace::compare_m(&ta, &tb, rank, &units, cfg.locate.ulp_tol, &tol, &m)?;
-            s += &crate::report::trace_text(&r);
+            s += &crate::report::trace_text(&r, v != Verdict::Identical);
             if r.full == 0 && r.divergence.is_none() {
                 let _ = writeln!(s, "warning: no records compared with values: the --from records of A and B do not overlap");
             }

@@ -98,6 +98,9 @@ fn examples_locate() {
             assert!(out.contains("→ loop: flux.f, subroutine CALC_FLUX (call #3, after loop at line 4)"), "{out}");
             assert!(out.contains("✓ fix: add ") && out.contains(" to flux.f → ✓"), "{out}");
         }
+        if name == "lorenz" {
+            assert!(out.contains("grows steadily over"), "{out}");
+        }
     }
 }
 
@@ -330,6 +333,7 @@ sources = ["new/prog.f90"]
     assert!(out.contains("subroutine ACC (call #1, exit)") && out.contains("result ACC"), "{out}");
     let j: serde_json::Value = serde_json::from_str(&sh(zure().args(["locate", "new", "--json"]).current_dir(&d))).unwrap();
     assert_eq!(j["trace"]["first_significant"]["unit"], "ACC");
+    assert!(j["trace"]["growth"]["rel"].as_array().is_some_and(|v| !v.is_empty()), "{j}");
     let o = zure().args(["run", "-q", "--json"]).current_dir(&d).output().unwrap();
     let j: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(j["builds"][2]["verdict"], "Zure");
@@ -424,6 +428,49 @@ sources = ["new/prog.f90"]
     assert!(out.contains("subroutine SCALE (call #1, exit)") && out.contains("variable: arg TOT"), "{out}");
     let out = locate(&format!("{map}assumed_size = true\n"));
     assert!(out.contains("variable: arg V") && out.contains("target   = 2.001"), "{out}");
+    // only V(*) differs: the digests agree, the full pass finds it
+    std::fs::write(
+        d.join("main.f"),
+        "      PROGRAM MAIN
+      DOUBLE PRECISION X(4)
+      DATA X /1D0,2D0,3D0,4D0/
+      CALL SCALE(X, 4)
+      PRINT '(4ES25.17)', X
+      END
+      SUBROUTINE SCALE(V, N)
+      INTEGER N, I
+      DOUBLE PRECISION V(*)
+      DO 10 I = 1, N
+        V(I) = V(I) * 2D0
+   10 CONTINUE
+      END
+",
+    )
+    .unwrap();
+    std::fs::write(
+        d.join("new/prog.f90"),
+        "module calc_m
+contains
+  subroutine scale_all(v)
+    double precision, intent(inout) :: v(:)
+    integer :: i
+    do i = 1, size(v)
+      v(i) = v(i) * 2d0
+      if (i == 1) v(i) = v(i) + 1d-3
+    end do
+  end subroutine
+end module
+program main
+  use calc_m
+  double precision :: x(4) = [1d0, 2d0, 3d0, 4d0]
+  call scale_all(x)
+  print '(4ES25.17)', x
+end program
+",
+    )
+    .unwrap();
+    let out = locate("[migration]\nunits = { SCALE = \"scale_all\" }\nassumed_size = true\n");
+    assert!(out.contains("subroutine SCALE (call #1, exit)") && out.contains("variable: arg V"), "{out}");
 }
 
 /// `zure locate` with LFortran (`ZURE_TEST_LFORTRAN`, default `lfortran`). Not on Windows:

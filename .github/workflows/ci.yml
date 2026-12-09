@@ -24,3 +24,37 @@ jobs:
       - run: |
           $ZURE_TEST_LFORTRAN --version
           cargo test --locked --test e2e lfortran_locate -- --nocapture
+
+  integrations:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y gfortran jq
+      - run: pip install fpm
+      - run: cargo build --locked
+      - name: zure init on an fpm package with a dependency
+        run: |
+          export PATH=$PWD/target/debug:$PATH
+          d=$RUNNER_TEMP/pkg
+          mkdir -p $d/app $d/src $d/dep/src
+          cd $d
+          printf 'name = "pkg"\n[dependencies]\ndep = { path = "dep" }\n' > fpm.toml
+          printf 'name = "dep"\n' > dep/fpm.toml
+          printf 'module dep_m\ncontains\n  double precision function h(n)\n    integer :: n, i\n    h = 0\n    do i = 1, n\n      h = h + 1d0 / i\n    end do\n  end function\nend module\n' > dep/src/dep.f90
+          printf 'module lib_m\n  use dep_m\ncontains\n  subroutine acc(n, s)\n    integer, intent(in) :: n\n    double precision, intent(out) :: s\n    s = h(n) * 2\n  end subroutine\nend module\n' > src/lib.f90
+          printf 'program main\n  use lib_m\n  double precision :: s\n  call acc(100000, s)\n  print "(ES25.17)", s\nend program\n' > app/main.f90
+          zure init
+          cat zure.toml
+          grep -q '^build = "fpm install' zure.toml
+          zure run -q || [ $? -eq 1 ]
+          # instrumented sources built through fpm
+          zure locate "gfortran -O3 -ffast-math" | tee locate.txt
+          grep -q "trace records compared" locate.txt
+      - name: workflow template summary
+        run: |
+          export PATH=$PWD/target/debug:$PATH
+          sed -n '/^          set +e/,/^          exit \$code/p' examples/github-actions/zure.yml | sed 's/^          //' > $RUNNER_TEMP/step.sh
+          cd examples/lorenz
+          bash $RUNNER_TEMP/step.sh || true
+          cat $GITHUB_STEP_SUMMARY
+          grep -q '^| gfortran -O2 | ' $GITHUB_STEP_SUMMARY

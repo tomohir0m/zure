@@ -72,7 +72,7 @@ pub struct Project {
     #[serde(default)]
     pub include: Vec<String>,
     /// External build command (make, cmake, fpm...). `{fc}` and `{flags}` are substituted;
-    /// FC / FFLAGS / FCFLAGS are also set. Runs in a copy of the project tree.
+    /// FC / FFLAGS / FCFLAGS (and FPM_FC / FPM_FFLAGS) are also set. Runs in a copy of the project tree.
     #[serde(default)]
     pub build: Option<String>,
     /// Executable produced by `build`, relative to the project root.
@@ -298,15 +298,23 @@ impl Config {
                 bail!("duplicate build label: {l}");
             }
         }
-        let mut seen = std::collections::HashSet::new();
+        // names are case-insensitive: two keys or two new names may differ only in case
+        let up = |s: &str| s.trim().to_ascii_uppercase();
+        let (mut old, mut new) = (std::collections::HashSet::new(), std::collections::HashSet::new());
         for (a, b) in &self.migration.units {
-            if a.trim().is_empty() || b.trim().is_empty() || !seen.insert(b.trim().to_ascii_uppercase()) {
-                bail!("migration.units: {a} = {b}: names must be non-empty and the new names distinct");
+            if a.trim().is_empty() || b.trim().is_empty() || !old.insert(up(a)) || !new.insert(up(b)) {
+                bail!("migration.units: {a} = {b}: names must be non-empty, the original and the new names distinct");
             }
         }
+        let (mut old, mut new) = (std::collections::HashSet::new(), std::collections::HashSet::new());
         for (a, b) in &self.migration.vars {
             if a.split(':').any(|x| x.trim().is_empty()) || a.matches(':').count() > 1 || b.trim().is_empty() {
                 bail!("migration.vars: {a} = {b}: expected \"UNIT:NAME\" or \"NAME\" = \"new name\"");
+            }
+            // new names are distinct within a routine (or among the global ones)
+            let unit = a.split_once(':').map_or(String::new(), |(u, _)| up(u));
+            if !old.insert(up(a)) || !new.insert((unit, up(b))) {
+                bail!("migration.vars: {a} = {b}: the original and the new names must be distinct");
             }
         }
         for n in &self.noise.builds {
@@ -495,3 +503,21 @@ runs = 2
 [locate]
 ulp_tol = 0
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migration_names() {
+        let cfg = |m: &str| -> Result<()> {
+            let t = format!("[project]\nsources = []\n[[build]]\ncompiler = \"gfortran\"\n[[build]]\ncompiler = \"flang\"\n[migration]\n{m}");
+            toml::from_str::<Config>(&t)?.validate()
+        };
+        assert!(cfg("units = { A = \"a2\", B = \"b2\" }\nvars = { \"A:X\" = \"x2\", \"B:Y\" = \"x2\", Z = \"z2\" }").is_ok());
+        assert!(cfg("units = { A = \"n\", b = \"N\" }").is_err());
+        assert!(cfg("units = { A = \"n\", a = \"m\" }").is_err());
+        assert!(cfg("vars = { \"A:X\" = \"y\", \"A:Z\" = \"Y\" }").is_err());
+        assert!(cfg("vars = { \"A:B:C\" = \"y\" }").is_err());
+    }
+}

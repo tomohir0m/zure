@@ -34,7 +34,7 @@ cargo install --path .
 ## 使い方
 
 ```sh
-zure init           # zure.toml の雛形を作成
+zure init           # zure.toml の雛形を作成（fpm パッケージでは fpm.toml から）
 zure                # TUI（r: 実行, l: 原因特定, p: レポート, q: 終了）
 zure run            # 表を出力（ZURE があれば終了コード 1）
 zure locate "gfortran -O3fm"
@@ -122,7 +122,15 @@ vars = { "DGEFA:IPVT" = "piv", N = "n_rows" }   # 1つのルーチン内、ま�
 assumed_size = true                  # V(*) を v(:) に書き換えた配列: 両方が記録する要素を比較
 ```
 
-大きさ引継ぎ配列は先頭の `locate.assumed_size` 要素だけを記録します。`assumed_size = true` にすると、その要素について配列全体と比べます。比較するのは値を記録するパスだけです（ダイジェストは対象の要素が違うため）。それ以外で大きさが変わった配列は対応付けられません。
+大きさ引継ぎ配列は先頭の `locate.assumed_size` 要素だけを記録します。`assumed_size = true` にすると、その要素について配列全体と比べます。比較するのは値を記録するパスだけです（ダイジェストは対象の要素が違うため）。ダイジェストが一致した場合、`zure locate` は先頭から値を比べ、`zure diff --loose` は両方を `--from 1` で記録するよう案内します。それ以外で大きさが変わった配列は対応付けられません。書き換え版で、名前を変えたルーチンや変数の旧名をそのまま使うもの（互換ラッパーなど）は飛ばします。
+
+### fpm パッケージ
+
+`fpm.toml` があるディレクトリで `zure init` を実行すると、パッケージの構成を読み取ります。対象は、ライブラリのソース（`src/` または `library.source-dir` 以下を再帰的に）、最初のプログラム（`[[executable]]` または `app/`）、`include-dir`、`build.link` です。依存パッケージがなければ zure がソースを直接コンパイルするので、`zure locate` のファイル探索も使えます。依存パッケージがあれば `build = "fpm install --prefix zure-bin"` を書き出し、各ビルドのコンパイラとフラグは `FPM_FC` / `FPM_FFLAGS` で fpm に渡します。トレース用のビルドでは、記録用の呼び出しに明示的なインターフェースがないため、コピーした `fpm.toml` に `[fortran] implicit-external = true` を設定します。
+
+### GitHub Actions
+
+[examples/github-actions/zure.yml](examples/github-actions/zure.yml) は、push と pull request のたびに `zure run --json` を実行します。結果の表と、ZURE になったビルドの `zure locate` の結果をジョブのサマリーに書き、`zure.json` を成果物として残し、ZURE があればジョブを失敗させます。`zure.toml` のあるリポジトリの `.github/workflows/` にコピーして使います。
 
 ## 設定
 
@@ -242,6 +250,12 @@ fix_flags = []                       # 試すフラグ（省略時はコンパ�
   - 入口でずれた場合：呼び出し元がその前に計算した値が原因です
   - 入口の差は、その変数が同じ呼び出しの出口で一致すれば無視します。その値は使われていない（出力専用の引数や未初期化の作業配列）と判断できるためです
 - 最初のビット差と、許容誤差を初めて超えた地点の両方を表示します
+- 誤差の増え方：許容誤差を初めて超えた後もトレースを読み進め（最大100万記録）、記録の区間ごとの最大の差を対数目盛のスパークラインで示します。差は各変数の最大値に対する相対値で、出口とループ後の記録から取ります（入口には未初期化の出力が入るため）。多くの桁にわたってじわじわ増える（丸め誤差の増幅：カオスや悪条件）のか、ある地点で段差状に跳ねる（分岐の違いやバグ）のか、片方だけ NaN や Inf になる（`×`）のかを見分けます：
+
+  ```
+  growth: ▁▁▁▁▁▁▁▁▁▁▂▂▂▂▂▂▃▃▃▃▄▄▄▄▄▅▅▅▅▅▆▆▆▆▆▇▇▇▇▇████████  rel 4.2e-16 → 2.0e0, records 7–50000
+    grows steadily over 16 decades: rounding amplified (chaotic or ill-conditioned)
+  ```
 - 計装でズレが消えた場合（最適化が変わるハイゼンバグ）は、原因ファイルを計装せず周辺だけを計装して再試行し、その呼び出し境界でズレを示します
 - ループ探索：サブルーチンの内部でズレた場合、その最上位の `DO` ループ（ブロック `DO`・ラベル付き `DO`・終端の共有・`!$omp end parallel do` の後）の直後に記録を追加します。記録するのはサブルーチンの変数と、ループ内で代入されるローカル変数で、入口でも記録します。原因の呼び出しだけを全値で記録し、ズレている値が変化した最初のループを報告するので、使われない入力や未初期化の作業配列は報告しません。記録はループの外に置くので、ループのベクトル化は保たれます
 - 対処フラグの検証：原因ファイル（または原因サブルーチンのファイル）だけを「対象のフラグ＋候補フラグ」で作り直し、ほかはそのままで実行して判定します。単独で効くフラグがなければ全部をまとめて試し、ddmin で効く最小の組に絞ります。効かない場合（複数のファイルが一緒にズレる、呼び出し元が原因など）や原因ファイルが不明な場合は、ビルド全体で試します。`project.build` を使う場合はビルド全体にフラグを足します。候補は gfortran が `-ffp-contract=off`・`-fno-tree-vectorize`（fast-math 時は `-fno-associative-math`・`-fno-reciprocal-math`・`-fno-fast-math` も）、flang が `-ffp-contract=off`、ifx/ifort が `-fp-model=precise`・`-no-fma`・`-no-vec`、nvfortran が `-Mnofma`・`-Kieee`・`-Mnovect`、LFortran が `--no-fast-math`（`--fast` 時）です
