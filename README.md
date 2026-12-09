@@ -43,6 +43,8 @@ zure record "ifort -O2" -o rec_old   # instrumented run, outputs and trace store
 zure diff rec_old rec_new            # compare two records (exit code 1 if ZURE)
 ```
 
+`run`, `locate` and `diff` take `--json` to print their results as JSON on stdout (progress stays on stderr), for scripts, CI and coding agents. Non-finite values are written as the strings `"NaN"`, `"Infinity"` and `"-Infinity"`.
+
 ```
 $ zure run
 build           max_rel_err    max_ulp  verdict
@@ -92,6 +94,25 @@ for values, record again on both machines with --from 1234 and diff those record
 
 The first `diff` compares digests and names the subroutine call and variables; recording again with `--from` gives the values. A record holds `manifest.json` and `run/` (outputs and trace); `build/` is not needed for `diff`.
 
+### A code and its rewrite
+
+To check a rewrite (FORTRAN 77 to modern Fortran, a refactoring), record the old and the new code, each with its own `zure.toml`, and compare with `--loose`:
+
+```sh
+zure record "gfortran -O0" -o rec_old      # in the old code's directory
+zure record "gfortran -O0" -o rec_new      # in the new code's directory
+zure diff rec_old rec_new --loose
+loose: 2 units in both
+  only in B (skipped): HALVE
+→ first difference: record 3: calc.f, subroutine ACC (call #1, exit)
+  variables: result ACC
+for values, record A again with --from 3 and B with --from 5, and diff those records with --loose
+```
+
+The same works within one `zure.toml`: give the rewrite its own `sources` in a `[[build]]` (above). `zure run` compares its outputs with the baseline, and `zure locate rewrite` traces both codes and reports the first routine that differs; with different sources the file search, loop search and fix flags are skipped.
+
+Only subroutines and functions found in both are compared; new helpers and removed routines are skipped. Variables are matched by name, type, kind and size: a COMMON variable matches a module variable of the same name, and function results match whatever their names. Variables found in only one of them are ignored. Renamed routines or arguments, variables whose kind changed (`INTEGER(4)` to `INTEGER(8)`), and arrays whose recorded size changed (assumed-size to assumed-shape), are not matched.
+
 ## Configuration
 
 ```toml
@@ -136,6 +157,12 @@ flags = ["-O3", "-ffast-math", "-march=native"]
 compiler = "flang"
 flags = ["-O2"]
 env = { OMP_NUM_THREADS = "4" }
+
+[[build]]
+label = "rewrite"                    # a rewrite of the same program (see below)
+compiler = "gfortran"
+flags = ["-O0"]
+sources = ["new/*.f90"]              # own sources (and `include`) instead of the project's
 
 [compare]
 abs_tol = 0.0
@@ -231,7 +258,7 @@ zure does not depend on which intrinsic procedures or IEEE modules a program use
 - `MODULE PROCEDURE` bodies of separate module procedures are not instrumented
 - An input argument that differs at entry and is then read is reported at entry, even when it is uninitialized memory; so is one whose call never reaches its exit in the trace (control flow diverges first)
 - Loops inside `BLOCK` / `ASSOCIATE` / `SELECT`, OpenMP parallel regions (other than combined `parallel do`) and units using OpenACC are not searched; line numbers refer to the preprocessed source for files with `#ifdef`
-- `zure diff` needs records of the same sources on machines with the same byte order
+- `zure diff` needs records of the same sources (or `--loose`) on machines with the same byte order
 
 ## Demos
 

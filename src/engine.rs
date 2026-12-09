@@ -7,7 +7,7 @@ use crate::fortran::{self, Globals, Opts, UnitInfo};
 use crate::trace::{self, Hit, TraceResult};
 use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -39,6 +39,7 @@ pub struct Results {
     pub baseline: String,
     pub tol: Option<Tol>,
     pub noise_runs: usize,
+    #[serde(with = "crate::compare::jf64")]
     pub noise_max: f64,
     pub noise_warn: Vec<String>,
     pub builds: Vec<BuildResult>,
@@ -94,7 +95,7 @@ fn rel(cfg: &Config, p: &Path) -> String {
     p.strip_prefix(&cfg.root).unwrap_or(p).to_string_lossy().replace('\\', "/")
 }
 
-/// Project-wide build context.
+/// Build context of one source set: the project's, or a build's own `sources`.
 struct Cx<'a> {
     cfg: &'a Config,
     files: Vec<PathBuf>,
@@ -107,11 +108,13 @@ struct Cx<'a> {
 }
 
 impl<'a> Cx<'a> {
-    fn new(cfg: &'a Config) -> Result<Self> {
-        let all: Vec<String> = cfg.builds.iter().flat_map(|b| b.flags.iter().cloned()).collect();
+    /// Context of build `g`'s sources, shared by every build with the same sources.
+    fn new(cfg: &'a Config, g: usize) -> Result<Self> {
+        let all: Vec<String> =
+            cfg.builds.iter().enumerate().filter(|(j, _)| cfg.same_sources(*j, g)).flat_map(|(_, b)| b.flags.iter().cloned()).collect();
         let width = fortran::fixed_width(&all);
-        let srcs = cfg.sources()?;
-        let mut incs = cfg.include_dirs();
+        let srcs = cfg.sources_of(g)?;
+        let mut incs = cfg.include_dirs_of(g);
         for s in &srcs {
             if let Some(p) = s.parent() {
                 if !incs.iter().any(|x| x == p) {
@@ -130,7 +133,13 @@ impl<'a> Cx<'a> {
             .files
             .iter()
             .map(|p| {
-                let mut v: Vec<String> = cfg.builds.iter().filter_map(|b| cx.source(b, &b.flags, p).ok()).collect();
+                let mut v: Vec<String> = cfg
+                    .builds
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, _)| cfg.same_sources(*j, g))
+                    .filter_map(|(_, b)| cx.source(b, &b.flags, p).ok())
+                    .collect();
                 v.sort();
                 v.dedup();
                 v
@@ -229,11 +238,26 @@ fn judge(cfg: &Config, r: &Reference, d: &RunData) -> Diff {
 }
 
 pub fn run_all(cfg: &Config, sink: &Sink) -> Result<Results> {
-    let cx = Cx::new(cfg)?;
     let n = cfg.builds.len();
     let bi = cfg.baseline();
+    // one context per source set
+    let mut groups: Vec<(usize, Cx)> = Vec::new();
+    let mut of = vec![0usize; n];
+    for i in 0..n {
+        of[i] = match groups.iter().position(|(g, _)| cfg.same_sources(*g, i)) {
+            Some(k) => k,
+            None => {
+                groups.push((i, Cx::new(cfg, i)?));
+                groups.len() - 1
+            }
+        };
+    }
+    let cx = &groups[of[bi]].1;
     let work = cfg.work_dir();
     sink(Ev::Log(format!("{} sources, {} builds", cx.files.len(), n)));
+    for (g, c) in groups.iter().filter(|(g, _)| !cfg.same_sources(*g, bi)) {
+        sink(Ev::Log(format!("{}: own sources ({} files)", cfg.label(*g), c.files.len())));
+    }
 
     struct Out {
         exe: PathBuf,
@@ -255,7 +279,7 @@ pub fn run_all(cfg: &Config, sink: &Sink) -> Result<Results> {
                 let dir = work.join("build").join(slug(&label));
                 sink(Ev::Status(label.clone(), "building".into()));
                 let r = (|| -> Result<Out> {
-                    let exe = cx.exe(i, &dir, inner)?;
+                    let exe = groups[of[i]].1.exe(i, &dir, inner)?;
                     sink(Ev::Status(label.clone(), "running".into()));
                     let t0 = Instant::now();
                     let data = build::run(cfg, &exe, &dir.join("run0"), &cfg.builds[i].env)?;
@@ -481,20 +505,28 @@ fn trace_run(cfg: &Config, exe: &Path, dir: &Path, env: &BTreeMap<String, String
 const NEVER: u64 = 9_000_000_000_000_000_000;
 
 /// Digest pass, then full values from the first mismatch.
-fn trace_pair(cx: &Cx, base: (&Path, &Build), tgt: (&Path, &Build), dir: &Path, units: &HashMap<String, UnitInfo>, sink: &Sink) -> Result<(TraceResult, RunData)> {
+fn trace_pair(
+    cx: &Cx,
+    base: (&Path, &Build),
+    tgt: (&Path, &Build),
+    dir: &Path,
+    units: &HashMap<String, UnitInfo>,
+    sink: &Sink,
+    m: &trace::Match,
+) -> Result<(TraceResult, RunData)> {
     let cfg = cx.cfg;
     let lc = &cfg.locate;
     let tol = Tol::from_cfg(&cfg.compare);
-    let (from, lim, dlim) = if lc.digest {
+    let (from, lim, dlim, first_digest) = if lc.digest {
         sink(Ev::Log("  digest pass".into()));
         let (_, bt) = trace_run(cfg, base.0, &dir.join("base1"), &base.1.env, NEVER, 0, lc.trace_limit as i64)?;
         let (tdata1, tt) = trace_run(cfg, tgt.0, &dir.join("target1"), &tgt.1.env, NEVER, 0, lc.trace_limit as i64)?;
-        let sc = trace::digest_scan(&bt, &tt, lc.rank)?;
+        let sc = trace::digest_scan_m(&bt, &tt, lc.rank, m)?;
         match sc.first {
             Some(k) => {
                 sink(Ev::Log(format!("  first digest mismatch at record {k}; full pass")));
-                // headers only before k
-                (k, lc.window, -1)
+                // headers only before k; loose pairing skips records, so each trace has its own number
+                (sc.first_raw.unwrap_or((k, k)), lc.window, -1, Some(k))
             }
             None => {
                 let res = TraceResult { records: sc.records, divergence: sc.divergence, truncated: sc.truncated, ..Default::default() };
@@ -502,14 +534,12 @@ fn trace_pair(cx: &Cx, base: (&Path, &Build), tgt: (&Path, &Build), dir: &Path, 
             }
         }
     } else {
-        (1, lc.trace_limit, 0)
+        ((1, 1), lc.trace_limit, 0, None)
     };
-    let (_, bt) = trace_run(cfg, base.0, &dir.join("base2"), &base.1.env, from, lim, dlim)?;
-    let (tdata, tt) = trace_run(cfg, tgt.0, &dir.join("target2"), &tgt.1.env, from, lim, dlim)?;
-    let mut r = trace::compare(&bt, &tt, lc.rank, units, lc.ulp_tol, &tol)?;
-    if lc.digest {
-        r.first_digest = Some(from);
-    }
+    let (_, bt) = trace_run(cfg, base.0, &dir.join("base2"), &base.1.env, from.0, lim, dlim)?;
+    let (tdata, tt) = trace_run(cfg, tgt.0, &dir.join("target2"), &tgt.1.env, from.1, lim, dlim)?;
+    let mut r = trace::compare_m(&bt, &tt, lc.rank, units, lc.ulp_tol, &tol, m)?;
+    r.first_digest = first_digest;
     Ok((r, tdata))
 }
 
@@ -602,13 +632,42 @@ fn loop_stage(
     Ok(trace::loop_delta(&bt, &tt, lc.rank, &h.unit, h.call, &units, lc.ulp_tol, &tol, significant)?.map(|x| (x, tdata)))
 }
 
+/// Locate against a build of other sources (a rewrite): no file search, loop search or fix
+/// flags; the trace compares the routines both have, variables matched by name.
+fn locate_rewrite(cx: &Cx, cxt: &Cx, (bb, tb): (&Build, &Build), ldir: &Path, rep: &mut LocateReport, sink: &Sink) -> Result<()> {
+    let log = |s: String| sink(Ev::Log(s));
+    rep.files_note = Some("different sources: file search skipped".into());
+    log("stage 2: subroutine trace (different sources: routines in both, variables by name)".into());
+    let d = ldir.join("trace");
+    let (nb, nt) = (cx.files.len(), cxt.files.len());
+    let base = traced_exe(cx, bb, &vec![true; nb], &vec![bb.flags.clone(); nb], &bb.flags, &d.join("bexe"), None)?;
+    let tgt = traced_exe(cxt, tb, &vec![true; nt], &vec![tb.flags.clone(); nt], &tb.flags, &d.join("texe"), None)?;
+    let names = |t: &Traced| -> HashSet<String> { t.units.iter().map(|u| u.name.clone()).collect() };
+    let common: HashSet<String> = names(&base).intersection(&names(&tgt)).cloned().collect();
+    log(format!("instrumented {} and {} units, {} in both", base.units.len(), tgt.units.len(), common.len()));
+    if common.is_empty() {
+        rep.trace_note = Some("no subroutine or function with the same name in both sources".into());
+        return Ok(());
+    }
+    let units: HashMap<String, UnitInfo> = base.units.iter().map(|u| (u.name.clone(), u.clone())).collect();
+    let (tr, _) = trace_pair(cx, (&base.exe, bb), (&tgt.exe, tb), &d, &units, sink, &trace::Match::Loose(common))?;
+    let agree = tr.first_diff.is_none() && tr.first_significant.is_none() && tr.divergence.is_none();
+    if agree && rep.verdict != Verdict::Identical && !tr.truncated {
+        rep.trace_note = Some("the routines in both agree: the difference comes from routines in only one of them or the main program".into());
+    }
+    rep.trace = Some(tr);
+    Ok(())
+}
+
 pub fn locate(cfg: &Config, target: &str, sink: &Sink) -> Result<LocateReport> {
-    let cx = Cx::new(cfg)?;
     let bi = cfg.baseline();
     let ti = cfg.index_of(target).ok_or_else(|| anyhow!("unknown build: {target}"))?;
     if ti == bi {
         bail!("{target} is the baseline");
     }
+    let cx = Cx::new(cfg, bi)?;
+    // the target compiles other sources (a rewrite)
+    let cxt = if cfg.same_sources(bi, ti) { None } else { Some(Cx::new(cfg, ti)?) };
     let (bl, tl) = (cfg.label(bi), cfg.label(ti));
     let (bb, tb) = (&cfg.builds[bi], &cfg.builds[ti]);
     let ldir = cfg.work_dir().join("locate").join(slug(&tl));
@@ -623,7 +682,14 @@ pub fn locate(cfg: &Config, target: &str, sink: &Sink) -> Result<LocateReport> {
     for nb in &cfg.noise.builds {
         if let Some(j) = cfg.index_of(nb) {
             let d = ldir.join(format!("noise_{}", slug(nb)));
-            let r = cx.exe(j, &d, cx.jobs).and_then(|e| build::run(cfg, &e, &d.join("run0"), &cfg.builds[j].env));
+            let own;
+            let c = if cfg.same_sources(j, bi) {
+                &cx
+            } else {
+                own = Cx::new(cfg, j)?;
+                &own
+            };
+            let r = c.exe(j, &d, cx.jobs).and_then(|e| build::run(cfg, &e, &d.join("run0"), &cfg.builds[j].env));
             match r {
                 Ok(x) => others.push(x),
                 Err(e) => log(format!("noise build {nb} failed: {e:#}")),
@@ -633,7 +699,7 @@ pub fn locate(cfg: &Config, target: &str, sink: &Sink) -> Result<LocateReport> {
     let reference = reference(cfg, &base_exe, &bdir, first, others, sink);
     let is_zure = |d: &RunData| judge(cfg, &reference, d).verdict() == Verdict::Zure;
     let tdir = ldir.join("target");
-    let tgt_exe = cx.exe(ti, &tdir, cx.jobs)?;
+    let tgt_exe = cxt.as_ref().unwrap_or(&cx).exe(ti, &tdir, cx.jobs)?;
     let tgt = build::run(cfg, &tgt_exe, &tdir.join("run0"), &tb.env)?;
     let verdict = judge(cfg, &reference, &tgt).verdict();
     let mut rep = LocateReport {
@@ -652,6 +718,14 @@ pub fn locate(cfg: &Config, target: &str, sink: &Sink) -> Result<LocateReport> {
     };
     if verdict != Verdict::Zure {
         log(format!("{tl}: {} — tracing anyway for first difference", verdict.text()));
+    }
+    if let Some(cxt) = &cxt {
+        locate_rewrite(&cx, cxt, (bb, tb), &ldir, &mut rep, sink)?;
+        rep.hints = crate::report::hints(cfg, bi, ti, &rep);
+        let mut res = load_results(cfg).unwrap_or_default();
+        res.locates.insert(tl.clone(), rep.clone());
+        save_results(cfg, &res)?;
+        return Ok(rep);
     }
 
     // ---- stage 1: file search (same compiler, direct build)
@@ -750,7 +824,7 @@ pub fn locate(cfg: &Config, target: &str, sink: &Sink) -> Result<LocateReport> {
                 which.join(", ")
             )));
         }
-        let (tr, tdata) = trace_pair(&cx, (&base.exe, bb), (&tgt.exe, tb), &d, &units, sink)?;
+        let (tr, tdata) = trace_pair(&cx, (&base.exe, bb), (&tgt.exe, tb), &d, &units, sink, &trace::Match::Strict)?;
         Ok(Ok((tr, tdata, nu)))
     };
     let instr: Vec<bool> = (0..n).map(|i| rep.files.is_empty() || culprit[i]).collect();
@@ -951,8 +1025,8 @@ pub struct Manifest {
 
 /// Build `build` instrumented, run it and store outputs + trace in a portable directory.
 pub fn record(cfg: &Config, build: &str, out: Option<&Path>, from: Option<u64>, sink: &Sink) -> Result<PathBuf> {
-    let cx = Cx::new(cfg)?;
     let i = cfg.index_of(build).ok_or_else(|| anyhow!("unknown build: {build}"))?;
+    let cx = Cx::new(cfg, i)?;
     let b = &cfg.builds[i];
     let label = cfg.label(i);
     let dir = out.map(Path::to_path_buf).unwrap_or_else(|| cfg.work_dir().join("record").join(slug(&label)));
@@ -1004,10 +1078,16 @@ fn manifest(dir: &Path) -> Result<Manifest> {
 }
 
 /// Compare two records (outputs and traces). Returns the text and whether they drift.
-pub fn diff_records(cfg: &Config, a: &Path, b: &Path) -> Result<(String, bool)> {
+/// `loose`: the records come from different sources (e.g. a FORTRAN 77 code and its
+/// rewrite): only units recorded in both are compared, variables matched by name.
+/// Returns the text, whether the outputs drift, and the same as JSON.
+pub fn diff_records(cfg: &Config, a: &Path, b: &Path, loose: bool) -> Result<(String, bool, serde_json::Value)> {
+    use serde_json::json;
     use std::fmt::Write as _;
     let (ma, mb) = (manifest(a)?, manifest(b)?);
     let mut s = String::new();
+    let side = |m: &Manifest| json!({ "build": m.build, "compiler": m.compiler_version.lines().next().unwrap_or(&m.compiler), "host": m.host, "from": m.from });
+    let mut j = json!({ "a": side(&ma), "b": side(&mb), "loose": loose });
     for (k, m) in [("A (reference)", &ma), ("B", &mb)] {
         let host = if m.host.is_empty() { String::new() } else { format!(" on {}", m.host) };
         let _ = writeln!(s, "{k}: {} ({}){host}", m.build, m.compiler_version.lines().next().unwrap_or(&m.compiler));
@@ -1015,10 +1095,29 @@ pub fn diff_records(cfg: &Config, a: &Path, b: &Path) -> Result<(String, bool)> 
     if ma.zure != mb.zure {
         let _ = writeln!(s, "warning: recorded with zure {} and {}", ma.zure, mb.zure);
     }
-    if ma.source_hash != mb.source_hash {
-        let _ = writeln!(s, "warning: instrumented sources differ (sources or preprocessing); traces may not line up");
-    }
-    if ma.from != mb.from {
+    let m = if loose {
+        let ua: HashSet<&str> = ma.units.iter().map(|u| u.name.as_str()).collect();
+        let ub: HashSet<&str> = mb.units.iter().map(|u| u.name.as_str()).collect();
+        let only = |x: &HashSet<&str>, y: &HashSet<&str>| {
+            let mut v: Vec<&str> = x.difference(y).copied().collect();
+            v.sort();
+            v.join(", ")
+        };
+        let _ = writeln!(s, "loose: {} units in both", ua.intersection(&ub).count());
+        for (k, o) in [("A", only(&ua, &ub)), ("B", only(&ub, &ua))] {
+            if !o.is_empty() {
+                let _ = writeln!(s, "  only in {k} (skipped): {o}");
+            }
+            j[format!("only_in_{}", k.to_ascii_lowercase())] = json!(o.split(", ").filter(|x| !x.is_empty()).collect::<Vec<_>>());
+        }
+        trace::Match::Loose(ua.intersection(&ub).map(|x| x.to_string()).collect())
+    } else {
+        if ma.source_hash != mb.source_hash {
+            let _ = writeln!(s, "warning: instrumented sources differ (sources or preprocessing); traces may not line up (try --loose)");
+        }
+        trace::Match::Strict
+    };
+    if (loose && ma.from.is_some() != mb.from.is_some()) || (!loose && ma.from != mb.from) {
         bail!("records differ in mode (digest / --from): record both the same way");
     }
     let tol = Tol::from_cfg(&cfg.compare);
@@ -1035,43 +1134,68 @@ pub fn diff_records(cfg: &Config, a: &Path, b: &Path) -> Result<(String, bool)> 
         d.n_differ,
         d.n_values
     );
+    j["outputs"] = json!({ "verdict": v, "diff": d });
     let (ta, tb) = (a.join("run").join("zure.trace"), b.join("run").join("zure.trace"));
     let rank = cfg.locate.rank;
+    let none = matches!(&m, trace::Match::Loose(c) if c.is_empty());
+    if none {
+        let _ = writeln!(s, "traces not compared: no subroutine or function with the same name in both");
+        j["trace_note"] = json!("no subroutine or function with the same name in both");
+    }
     match ma.from {
+        _ if none => {}
         None => {
-            let sc = trace::digest_scan(&ta, &tb, rank)?;
+            let sc = trace::digest_scan_m(&ta, &tb, rank, &m)?;
             match sc.first {
                 Some(k) => {
-                    if let Some(at) = trace::describe(&ta, &tb, rank, k)? {
+                    let raw = sc.first_raw;
+                    j["first_difference"] = json!({ "record": k, "from_a": raw.map_or(k, |r| r.0), "from_b": raw.map_or(k, |r| r.1) });
+                    if let Some(at) = trace::describe(&ta, &tb, rank, k, &m)? {
+                        let fd = &mut j["first_difference"];
+                        fd["unit"] = json!(at.unit);
+                        fd["call"] = json!(at.call);
+                        fd["at"] = json!(at.at);
+                        fd["variables"] = json!(at.vars);
                         let file = ma.units.iter().find(|u| u.name == at.unit).map(|u| format!("{}, ", u.file)).unwrap_or_default();
                         let _ = writeln!(s, "→ first difference: record {k}: {file}subroutine {} (call #{}, {})", at.unit, at.call, at.at);
                         if !at.vars.is_empty() {
                             let _ = writeln!(s, "  variables: {}", at.vars.join(", "));
                         }
                     }
-                    let _ = writeln!(
-                        s,
-                        "for values, record again on both machines with --from {k} and diff those records"
-                    );
+                    match (&m, raw) {
+                        (trace::Match::Loose(_), Some((x, y))) => {
+                            let _ = writeln!(s, "for values, record A again with --from {x} and B with --from {y}, and diff those records with --loose");
+                        }
+                        _ => {
+                            let _ = writeln!(s, "for values, record again on both machines with --from {k} and diff those records");
+                        }
+                    }
                 }
                 None => {
                     let _ = writeln!(s, "traces identical ({} records)", sc.records);
                 }
             }
-            if let Some(d) = sc.divergence {
+            if let Some(d) = &sc.divergence {
                 let _ = writeln!(s, "control flow: {d}");
             }
             if sc.truncated {
                 let _ = writeln!(s, "(trace truncated at locate.trace_limit)");
             }
+            j["divergence"] = json!(sc.divergence);
+            j["truncated"] = json!(sc.truncated);
         }
         Some(_) => {
             let units: HashMap<String, UnitInfo> = ma.units.iter().map(|u| (u.name.clone(), u.clone())).collect();
-            let r = trace::compare(&ta, &tb, rank, &units, cfg.locate.ulp_tol, &tol)?;
+            let r = trace::compare_m(&ta, &tb, rank, &units, cfg.locate.ulp_tol, &tol, &m)?;
             s += &crate::report::trace_text(&r);
+            if r.full == 0 && r.divergence.is_none() {
+                let _ = writeln!(s, "warning: no records compared with values: the --from records of A and B do not overlap");
+            }
+            j["trace"] = json!(r);
         }
     }
-    Ok((s, v == Verdict::Zure))
+    j["zure"] = json!(v == Verdict::Zure);
+    Ok((s, v == Verdict::Zure, j))
 }
 
 #[cfg(test)]

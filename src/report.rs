@@ -128,7 +128,15 @@ pub fn hints(cfg: &Config, bi: usize, ti: usize, r: &LocateReport) -> Vec<String
         .or_else(|| r.trace.as_ref().and_then(|t| t.first_diff.as_ref().or(t.first_significant.as_ref())))
         .map(|h| h.culprit.clone())
         .unwrap_or_else(|| "the culprit routine".into());
+    let found = r.loop_hit.is_some() || r.trace.as_ref().is_some_and(|t| t.first_diff.is_some() || t.first_significant.is_some());
+    // identical outputs and no difference traced: nothing to fix
+    if !found && r.verdict == Verdict::Identical {
+        return vec![];
+    }
     let mut v = Vec::new();
+    if !cfg.same_sources(bi, ti) {
+        v.push(format!("the builds compile different sources: compare {unit} with its counterpart in the other sources"));
+    }
     if has("fast-math") || has("Ofast") || has("fp-model=fast") || has("ffp-model=fast") {
         v.push(format!(
             "fast-math allows reassociation and reciprocal approximation; build {unit} with -fno-fast-math (or -fp-model=precise) or fix the summation order"

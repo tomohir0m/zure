@@ -4,7 +4,7 @@ use crate::compare::{err, passes, Tol};
 use crate::fortran::UnitInfo;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufReader, ErrorKind, Read};
 use std::path::{Path, PathBuf};
@@ -18,6 +18,8 @@ struct Var {
     label: String,
     code: i32,
     n: usize,
+    /// element size in bytes
+    esz: usize,
     data: Data,
 }
 
@@ -102,7 +104,7 @@ impl Reader {
             } else {
                 Data::Digest(i64::from_ne_bytes(self.bytes(8)?.try_into().unwrap()))
             };
-            vars.push(Var { label, code, n, data });
+            vars.push(Var { label, code, n, esz, data });
         }
         Ok(Some(Event { mode, tag, name, vars }))
     }
@@ -133,8 +135,11 @@ pub struct Hit {
     pub at: String,
     pub var: String,
     pub index: String,
+    #[serde(with = "crate::compare::jf64")]
     pub base: f64,
+    #[serde(with = "crate::compare::jf64")]
     pub target: f64,
+    #[serde(with = "crate::compare::jf64")]
     pub rel: f64,
     pub ulp: u64,
     pub n_diff: usize,
@@ -152,6 +157,9 @@ pub struct TraceResult {
     pub first_significant: Option<Hit>,
     pub divergence: Option<String>,
     pub truncated: bool,
+    /// records compared with values
+    #[serde(default)]
+    pub full: u64,
 }
 
 pub fn var_desc(label: &str) -> String {
@@ -222,6 +230,92 @@ fn split_probe(name: &str) -> (&str, &str) {
     name.split_once('@').unwrap_or((name, ""))
 }
 
+/// How the events of two traces are paired.
+pub enum Match {
+    /// same sources: every event and variable in the same order
+    Strict,
+    /// rewritten sources: only units in both, variables matched by name
+    Loose(HashSet<String>),
+}
+
+/// Variable name without its storage: COMMON block, module, host, local. Function results
+/// match whatever their names: `=R` -> `=`, `=R%X` -> `=%X`.
+fn loose_key(label: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(r) = label.strip_prefix('=') {
+        return match r.find('%') {
+            Some(k) => format!("={}", &r[k..]).into(),
+            None => "=".into(),
+        };
+    }
+    let l = label.trim_start_matches(['^', '~']);
+    let l = match l.strip_prefix('/') {
+        Some(r) => r.split_once('/').map_or(r, |x| x.1),
+        None => l,
+    };
+    l.split_once("::").map_or(l, |x| x.1).into()
+}
+
+/// Keep only the variables found in both events (same name, type, kind and size), in A's order.
+fn align(a: &mut Event, b: &mut Event) {
+    let mut bv: Vec<Option<Var>> = b.vars.drain(..).map(Some).collect();
+    let mut va = Vec::new();
+    for x in a.vars.drain(..) {
+        let k = loose_key(&x.label);
+        let j = bv.iter().position(|y| y.as_ref().is_some_and(|y| y.code == x.code && y.n == x.n && y.esz == x.esz && loose_key(&y.label) == k));
+        if let Some(j) = j {
+            let mut y = bv[j].take().unwrap();
+            y.label = x.label.clone();
+            va.push(x);
+            b.vars.push(y);
+        }
+    }
+    a.vars = va;
+}
+
+/// Two traces read side by side.
+struct Pair {
+    ra: Reader,
+    rb: Reader,
+    common: Option<HashSet<String>>,
+    /// events read from each trace, skipped ones included
+    raw: (u64, u64),
+}
+
+impl Pair {
+    fn open(base: &Path, tgt: &Path, rank: usize, m: &Match) -> Result<Self> {
+        let common = match m {
+            Match::Strict => None,
+            Match::Loose(c) => Some(c.clone()),
+        };
+        Ok(Self { ra: Reader::open(&find_trace(base, rank))?, rb: Reader::open(&find_trace(tgt, rank))?, common, raw: (0, 0) })
+    }
+
+    fn pull(r: &mut Reader, common: &Option<HashSet<String>>, n: &mut u64) -> Result<Option<Event>> {
+        loop {
+            let Some(e) = r.next()? else { return Ok(None) };
+            *n += 1;
+            if common.as_ref().map_or(true, |c| c.contains(split_probe(&e.name).0)) {
+                return Ok(Some(e));
+            }
+        }
+    }
+
+    fn next(&mut self) -> Result<(Option<Event>, Option<Event>)> {
+        let mut a = Self::pull(&mut self.ra, &self.common, &mut self.raw.0)?;
+        let mut b = Self::pull(&mut self.rb, &self.common, &mut self.raw.1)?;
+        if let (Some(x), Some(y), Some(_)) = (a.as_mut(), b.as_mut(), &self.common) {
+            if x.tag == y.tag && x.name == y.name {
+                align(x, y);
+            }
+        }
+        Ok((a, b))
+    }
+
+    fn limited(&self) -> bool {
+        self.ra.limited || self.rb.limited
+    }
+}
+
 /// Where a digest record sits: unit, entry/exit/loop, call number, differing variables.
 #[derive(Debug, Clone)]
 pub struct DigestAt {
@@ -232,13 +326,12 @@ pub struct DigestAt {
 }
 
 /// Describe record `k` of two digest traces.
-pub fn describe(base: &Path, tgt: &Path, rank: usize, k: u64) -> Result<Option<DigestAt>> {
-    let mut ra = Reader::open(&find_trace(base, rank))?;
-    let mut rb = Reader::open(&find_trace(tgt, rank))?;
+pub fn describe(base: &Path, tgt: &Path, rank: usize, k: u64, m: &Match) -> Result<Option<DigestAt>> {
+    let mut p = Pair::open(base, tgt, rank, m)?;
     let mut calls: HashMap<String, u64> = HashMap::new();
     let mut stack: Vec<u64> = Vec::new();
     let mut rec = 0u64;
-    while let (Some(a), Some(b)) = (ra.next()?, rb.next()?) {
+    while let (Some(a), Some(b)) = p.next()? {
         rec += 1;
         let call = if a.tag == 'E' {
             let c = calls.entry(a.name.clone()).or_insert(0);
@@ -249,10 +342,13 @@ pub fn describe(base: &Path, tgt: &Path, rank: usize, k: u64) -> Result<Option<D
         };
         if rec == k {
             let (u, line) = split_probe(&a.name);
+            // records of different calls (control flow diverged) have nothing to pair
+            let same = a.tag == b.tag && a.name == b.name;
             let vars = a
                 .vars
                 .iter()
                 .zip(&b.vars)
+                .filter(|_| same)
                 .filter(|(x, y)| match (&x.data, &y.data) {
                     (Data::Digest(p), Data::Digest(q)) => p != q,
                     (Data::Full { bytes: p, .. }, Data::Full { bytes: q, .. }) => p != q,
@@ -278,6 +374,8 @@ pub fn describe(base: &Path, tgt: &Path, rank: usize, k: u64) -> Result<Option<D
 
 pub struct Scan {
     pub first: Option<u64>,
+    /// record numbers of `first` in each trace (they differ with loose pairing), for `--from`
+    pub first_raw: Option<(u64, u64)>,
     pub divergence: Option<String>,
     pub records: u64,
     /// trace stopped at its limit
@@ -289,28 +387,39 @@ pub struct Scan {
 /// A difference at a call's entry is held back: if the matching exit (and everything
 /// in between) agrees, the differing input was never used (output-only argument,
 /// uninitialized work array) and the scan goes on.
+#[cfg(test)]
 pub fn digest_scan(base: &Path, tgt: &Path, rank: usize) -> Result<Scan> {
-    let mut ra = Reader::open(&find_trace(base, rank))?;
-    let mut rb = Reader::open(&find_trace(tgt, rank))?;
+    digest_scan_m(base, tgt, rank, &Match::Strict)
+}
+
+pub fn digest_scan_m(base: &Path, tgt: &Path, rank: usize, m: &Match) -> Result<Scan> {
+    let mut p = Pair::open(base, tgt, rank, m)?;
     let mut rec = 0u64;
     let mut depth = 0usize;
-    // (call depth, record) of held-back entry differences
-    let mut pend: Vec<(usize, u64)> = Vec::new();
+    // (call depth, record, raw record numbers) of held-back entry differences
+    let mut pend: Vec<(usize, u64, (u64, u64))> = Vec::new();
+    // first difference: the earliest held-back entry, else this record
+    let at = |pend: &[(usize, u64, (u64, u64))], rec: u64, raw: (u64, u64)| pend.first().map_or((rec, raw), |q| (q.1, q.2));
+    let scan = |first: Option<(u64, (u64, u64))>, divergence: Option<String>, records: u64, truncated: bool| Scan {
+        first: first.map(|f| f.0),
+        first_raw: first.map(|f| f.1),
+        divergence,
+        records,
+        truncated,
+    };
     loop {
-        let (a, b) = match (ra.next()?, rb.next()?) {
+        let (a, b) = match p.next()? {
             (Some(a), Some(b)) => (a, b),
-            (None, None) => {
-                return Ok(Scan { first: pend.first().map(|p| p.1), divergence: None, records: rec, truncated: ra.limited || rb.limited })
-            }
+            (None, None) => return Ok(scan(pend.first().map(|q| (q.1, q.2)), None, rec, p.limited())),
             _ => {
-                let lim = ra.limited || rb.limited;
+                let lim = p.limited();
                 let d = (!lim).then(|| format!("trace length differs after {rec} records"));
-                return Ok(Scan { first: pend.first().map(|p| p.1), divergence: d, records: rec, truncated: lim });
+                return Ok(scan(pend.first().map(|q| (q.1, q.2)), d, rec, lim));
             }
         };
         rec += 1;
         if let Some(d) = same_shape(&a, &b) {
-            return Ok(Scan { first: Some(pend.first().map_or(rec, |p| p.1)), divergence: Some(format!("record {rec}: {d}")), records: rec, truncated: false });
+            return Ok(scan(Some(at(&pend, rec, p.raw)), Some(format!("record {rec}: {d}")), rec, false));
         }
         let differ = a.vars.iter().zip(&b.vars).any(|(x, y)| match (&x.data, &y.data) {
             (Data::Digest(p), Data::Digest(q)) => p != q,
@@ -319,19 +428,19 @@ pub fn digest_scan(base: &Path, tgt: &Path, rank: usize) -> Result<Scan> {
         });
         if a.tag == 'E' {
             if differ {
-                pend.push((depth, rec));
+                pend.push((depth, rec, p.raw));
             }
             depth += 1;
         } else if a.tag == 'L' {
             if differ {
-                return Ok(Scan { first: Some(pend.first().map_or(rec, |p| p.1)), divergence: None, records: rec, truncated: false });
+                return Ok(scan(Some(at(&pend, rec, p.raw)), None, rec, false));
             }
         } else {
             depth = depth.saturating_sub(1);
             if differ {
-                return Ok(Scan { first: Some(pend.first().map_or(rec, |p| p.1)), divergence: None, records: rec, truncated: false });
+                return Ok(scan(Some(at(&pend, rec, p.raw)), None, rec, false));
             }
-            if pend.last().is_some_and(|p| p.0 == depth) {
+            if pend.last().is_some_and(|q| q.0 == depth) {
                 pend.pop();
             }
         }
@@ -502,6 +611,7 @@ fn settled(res: &TraceResult, held: &[Held]) -> (bool, bool) {
 }
 
 /// Pass 2: compare full values (records written in full mode).
+#[cfg(test)]
 pub fn compare(
     base: &Path,
     tgt: &Path,
@@ -510,8 +620,19 @@ pub fn compare(
     ulp_tol: u64,
     tol: &Tol,
 ) -> Result<TraceResult> {
-    let mut ra = Reader::open(&find_trace(base, rank))?;
-    let mut rb = Reader::open(&find_trace(tgt, rank))?;
+    compare_m(base, tgt, rank, units, ulp_tol, tol, &Match::Strict)
+}
+
+pub fn compare_m(
+    base: &Path,
+    tgt: &Path,
+    rank: usize,
+    units: &HashMap<String, UnitInfo>,
+    ulp_tol: u64,
+    tol: &Tol,
+    m: &Match,
+) -> Result<TraceResult> {
+    let mut p = Pair::open(base, tgt, rank, m)?;
     let mut res = TraceResult::default();
     let mut calls: HashMap<String, u64> = HashMap::new();
     let mut stack: Vec<(String, u64)> = Vec::new();
@@ -530,11 +651,11 @@ pub fn compare(
         }
     }
     loop {
-        let (a, b) = match (ra.next()?, rb.next()?) {
+        let (a, b) = match p.next()? {
             (None, None) => break,
             (Some(a), Some(b)) => (a, b),
             _ => {
-                if !(ra.limited || rb.limited) {
+                if !p.limited() {
                     res.divergence = Some(format!("trace length differs after {} records", res.records));
                 }
                 break;
@@ -553,6 +674,7 @@ pub fn compare(
             stack.last().map(|s| s.1).unwrap_or(0)
         };
         if a.mode == 2 && b.mode == 2 {
+            res.full += 1;
             // per variable: (index, number differing) beyond ulp_tol / beyond tolerance
             let mut cand: Vec<(usize, Option<(usize, usize)>, Option<(usize, usize)>)> = Vec::new();
             let mut dec: Vec<(Vec<f64>, Vec<f64>)> = Vec::new();
@@ -710,7 +832,7 @@ pub fn compare(
         }
     }
     commit(&mut res, pend.into_iter());
-    res.truncated = ra.limited || rb.limited;
+    res.truncated = p.limited();
     Ok(res)
 }
 
@@ -856,6 +978,103 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    fn loose(units: &[&str]) -> Match {
+        Match::Loose(units.iter().map(|u| u.to_string()).collect())
+    }
+
+    #[test]
+    fn loose_common_to_module() {
+        let dir = std::env::temp_dir().join(format!("zure_lo1_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (pa, pb) = (dir.join("a"), dir.join("b"));
+        let tol = Tol { abs: 0.0, rel: 1e-10, ulp: 0, f32: false, auto_abs: false };
+        let mut a = Vec::new();
+        ev(&mut a, 2, b'E', "STEP", &[("/STATE/T", 1, &[1.0])]);
+        ev(&mut a, 2, b'X', "STEP", &[("/STATE/T", 1, &[2.0])]);
+        std::fs::write(&pa, a).unwrap();
+        let mut b = Vec::new();
+        ev(&mut b, 2, b'E', "STEP", &[("STATE_M::T", 1, &[1.0])]);
+        ev(&mut b, 2, b'X', "STEP", &[("STATE_M::T", 1, &[2.5])]);
+        std::fs::write(&pb, b).unwrap();
+        // strict: the labels differ
+        assert!(compare(&pa, &pb, 0, &HashMap::new(), 0, &tol).unwrap().divergence.is_some());
+        let r = compare_m(&pa, &pb, 0, &HashMap::new(), 0, &tol, &loose(&["STEP"])).unwrap();
+        assert!(r.divergence.is_none());
+        let h = r.first_significant.unwrap();
+        assert_eq!((h.at.as_str(), h.var.as_str()), ("exit", "COMMON /STATE/ T"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn loose_result_rename_and_extra_vars() {
+        let dir = std::env::temp_dir().join(format!("zure_lo2_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (pa, pb) = (dir.join("a"), dir.join("b"));
+        // A has a work array W the rewrite dropped; B has an extra intent(out) N
+        let mut a = Vec::new();
+        ev(&mut a, 1, b'E', "F", &[("X", 1, &[1.0]), ("W", 1, &[7.0, 8.0])]);
+        ev(&mut a, 1, b'X', "F", &[("X", 1, &[1.0]), ("W", 1, &[0.0, 0.0]), ("=F", 1, &[3.0])]);
+        std::fs::write(&pa, a).unwrap();
+        let mk = |r: f64| {
+            let mut b = Vec::new();
+            ev(&mut b, 1, b'E', "F", &[("X", 1, &[1.0])]);
+            ev(&mut b, 1, b'X', "F", &[("X", 1, &[1.0]), ("N", 2, &[4.0]), ("=RES", 1, &[r])]);
+            std::fs::write(&pb, b).unwrap();
+        };
+        mk(3.0);
+        let sc = digest_scan_m(&pa, &pb, 0, &loose(&["F"])).unwrap();
+        assert_eq!((sc.first, sc.divergence), (None, None));
+        mk(3.5);
+        let sc = digest_scan_m(&pa, &pb, 0, &loose(&["F"])).unwrap();
+        assert_eq!(sc.first, Some(2));
+        let d = describe(&pa, &pb, 0, 2, &loose(&["F"])).unwrap().unwrap();
+        assert_eq!((d.at.as_str(), d.vars.clone()), ("exit", vec!["result F".to_string()]));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn align_by_name_kind_and_component() {
+        let var = |l: &str, code: i32, esz: usize| Var { label: l.into(), code, n: 1, esz, data: Data::Digest(0) };
+        let mut a = Event { mode: 1, tag: 'X', name: "F".into(), vars: vec![var("N", 2, 4), var("=R%X", 1, 8), var("=R%Y", 1, 8)] };
+        // fields declared the other way round, N made INTEGER(8)
+        let mut b = Event { mode: 1, tag: 'X', name: "F".into(), vars: vec![var("=RES%Y", 1, 8), var("=RES%X", 1, 8), var("N", 2, 8)] };
+        align(&mut a, &mut b);
+        let l = |e: &Event| e.vars.iter().map(|v| v.label.clone()).collect::<Vec<_>>();
+        assert_eq!(l(&a), vec!["=R%X", "=R%Y"]);
+        assert_eq!(b.vars.iter().map(|v| v.esz).collect::<Vec<_>>(), vec![8, 8]);
+        assert_eq!(l(&a), l(&b));
+    }
+
+    #[test]
+    fn loose_skips_new_helpers() {
+        let dir = std::env::temp_dir().join(format!("zure_lo3_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (pa, pb) = (dir.join("a"), dir.join("b"));
+        let mut a = Vec::new();
+        ev(&mut a, 1, b'E', "MAIN2", &[]);
+        ev(&mut a, 1, b'E', "CALC", &[("X", 1, &[1.0])]);
+        ev(&mut a, 1, b'X', "CALC", &[("X", 1, &[2.0])]);
+        ev(&mut a, 1, b'X', "MAIN2", &[]);
+        std::fs::write(&pa, a).unwrap();
+        // the rewrite split CALC: a new helper is called inside it, and the result drifts
+        let mut b = Vec::new();
+        ev(&mut b, 1, b'E', "MAIN2", &[]);
+        ev(&mut b, 1, b'E', "CALC", &[("X", 1, &[1.0])]);
+        ev(&mut b, 1, b'E', "HELPER", &[("Y", 1, &[1.0])]);
+        ev(&mut b, 1, b'X', "HELPER", &[("Y", 1, &[2.5])]);
+        ev(&mut b, 1, b'X', "CALC", &[("X", 1, &[2.5])]);
+        ev(&mut b, 1, b'X', "MAIN2", &[]);
+        std::fs::write(&pb, b).unwrap();
+        let m = loose(&["MAIN2", "CALC"]);
+        assert!(digest_scan(&pa, &pb, 0).unwrap().divergence.is_some());
+        let sc = digest_scan_m(&pa, &pb, 0, &m).unwrap();
+        assert_eq!((sc.first, sc.divergence), (Some(3), None));
+        assert_eq!(sc.first_raw, Some((3, 5)));
+        assert_eq!(loose_key("^H::Z%Q"), "Z%Q");
+        assert_eq!((loose_key("=R%X"), loose_key("=RES")), ("=%X".into(), "=".into()));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn loop_probe_events() {
         let dir = std::env::temp_dir().join(format!("zure_probe_{}", std::process::id()));
@@ -876,7 +1095,7 @@ mod tests {
         assert_eq!((h.unit.as_str(), h.at.as_str(), h.call, h.var.as_str()), ("CALC", "after loop at line 12", 1, "local T"));
         let k = digest_scan(&a, &b, 0).unwrap().first;
         assert_eq!(k, Some(2));
-        let d = describe(&a, &b, 0, 2).unwrap().unwrap();
+        let d = describe(&a, &b, 0, 2, &Match::Strict).unwrap().unwrap();
         assert_eq!((d.unit.as_str(), d.at.as_str(), d.call), ("CALC", "after loop at line 12", 1));
         std::fs::remove_dir_all(&dir).ok();
     }

@@ -43,6 +43,8 @@ zure record "ifort -O2" -o rec_old   # 計装して実行し、出力とトレ�
 zure diff rec_old rec_new            # 2つの記録を比較（ZURE なら終了コード 1）
 ```
 
+`run`・`locate`・`diff` に `--json` を付けると、結果を JSON で標準出力に出します（進行状況は標準エラー出力）。スクリプトや CI、コーディングエージェントから使えます。有限でない値は文字列 `"NaN"`・`"Infinity"`・`"-Infinity"` で出します。
+
 ```
 $ zure run
 build           max_rel_err    max_ulp  verdict
@@ -92,6 +94,25 @@ for values, record again on both machines with --from 1234 and diff those record
 
 最初の `diff` はダイジェストを比べ、ズレた呼び出しと変数を示します。`--from` を付けて記録し直すと値まで分かります。記録には `manifest.json` と `run/`（出力とトレース）があれば足ります。`build/` は `diff` には不要です。
 
+### 元のコードと書き換えたコードの比較
+
+書き換え（FORTRAN 77 からモダン Fortran への移行、リファクタリング）を確かめるには、旧コードと新コードをそれぞれの `zure.toml` で記録し、`--loose` で比較します。
+
+```sh
+zure record "gfortran -O0" -o rec_old      # 旧コードのディレクトリで
+zure record "gfortran -O0" -o rec_new      # 新コードのディレクトリで
+zure diff rec_old rec_new --loose
+loose: 2 units in both
+  only in B (skipped): HALVE
+→ first difference: record 3: calc.f, subroutine ACC (call #1, exit)
+  variables: result ACC
+for values, record A again with --from 3 and B with --from 5, and diff those records with --loose
+```
+
+1つの `zure.toml` でも同じことができます。`[[build]]` に書き換え版の `sources` を指定すると（上の例）、`zure run` がその出力をベースラインと比べ、`zure locate rewrite` が両方のコードをトレースして、最初にズレたルーチンを報告します。ソースが異なる場合、ファイル探索・ループ探索・対処フラグの検証は行いません。
+
+両方にあるサブルーチンと関数だけを比較し、新しく足した補助ルーチンや削除したルーチンは飛ばします。変数は名前・型・種別（kind）・要素数で対応付けます。COMMON 変数は同じ名前のモジュール変数と対応し、関数の戻り値は名前が違っても対応します。片方にしかない変数は無視します。名前を変えたルーチンや引数、種別を変えた変数（`INTEGER(4)` から `INTEGER(8)` など）、記録される要素数が変わった配列（大きさ引継ぎ配列から形状引継ぎ配列への変更など）は対応付けられません。
+
 ## 設定
 
 ```toml
@@ -136,6 +157,12 @@ flags = ["-O3", "-ffast-math", "-march=native"]
 compiler = "flang"
 flags = ["-O2"]
 env = { OMP_NUM_THREADS = "4" }
+
+[[build]]
+label = "rewrite"                    # 同じプログラムの書き換え版（後述）
+compiler = "gfortran"
+flags = ["-O0"]
+sources = ["new/*.f90"]              # プロジェクトの代わりに使う独自のソース（と `include`）
 
 [compare]
 abs_tol = 0.0
@@ -231,7 +258,7 @@ zure はプログラムが使う組み込み手続きや IEEE モジュールに
 - 分離モジュール手続きのうち `MODULE PROCEDURE` 形式の本体は計装しません
 - 入口で異なる入力引数がその後読まれる場合は、未初期化メモリであっても入口のズレとして報告します。トレース上でその呼び出しが出口に届かない場合（先に制御フローが分かれる場合）も同じです
 - `BLOCK` / `ASSOCIATE` / `SELECT` の中、OpenMP の並列領域（`parallel do` の結合形を除く）のループと、OpenACC を使うユニットはループ探索の対象外です。`#ifdef` を含むファイルの行番号は前処理後のソースの行です
-- `zure diff` は、同じソースで、バイト順の同じマシン同士の記録が対象です
+- `zure diff` は、同じソース（または `--loose`）で、バイト順の同じマシン同士の記録が対象です
 
 ## デモ
 

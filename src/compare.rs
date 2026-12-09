@@ -73,16 +73,52 @@ pub fn passes(e: &Err, t: &Tol) -> bool {
     e.ulp == 0 || e.abs <= t.abs || e.rel <= t.rel || e.ulp <= t.ulp
 }
 
+/// f64 in JSON: non-finite values as "NaN", "Infinity", "-Infinity" (serde_json writes
+/// null); null reads back as NaN.
+pub mod jf64 {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(v: &f64, s: S) -> Result<S::Ok, S::Error> {
+        match *v {
+            x if x.is_finite() => s.serialize_f64(x),
+            x if x.is_nan() => s.serialize_str("NaN"),
+            x if x > 0.0 => s.serialize_str("Infinity"),
+            _ => s.serialize_str("-Infinity"),
+        }
+    }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum F {
+        N(f64),
+        S(String),
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+        Ok(match Option::<F>::deserialize(d)? {
+            Some(F::N(x)) => x,
+            Some(F::S(t)) if t == "Infinity" => f64::INFINITY,
+            Some(F::S(t)) if t == "-Infinity" => f64::NEG_INFINITY,
+            _ => f64::NAN,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VDiff {
     pub output: String,
     pub line: usize,
     pub col: usize,
+    #[serde(with = "crate::compare::jf64")]
     pub base: f64,
+    #[serde(with = "crate::compare::jf64")]
     pub target: f64,
+    #[serde(with = "crate::compare::jf64")]
     pub abs: f64,
+    #[serde(with = "crate::compare::jf64")]
     pub rel: f64,
     pub ulp: u64,
+    #[serde(with = "crate::compare::jf64")]
     pub noise: f64,
 }
 
@@ -94,7 +130,9 @@ pub struct Diff {
     pub n_fail: usize,
     /// Fail tolerance but within noise floor.
     pub n_noise: usize,
+    #[serde(with = "crate::compare::jf64")]
     pub max_abs: f64,
+    #[serde(with = "crate::compare::jf64")]
     pub max_rel: f64,
     pub max_ulp: u64,
     pub structural: Option<String>,
@@ -277,6 +315,16 @@ fn sort_worst(v: &mut Vec<VDiff>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_non_finite() {
+        #[derive(Serialize, Deserialize)]
+        struct T(#[serde(with = "jf64")] f64);
+        let j = serde_json::to_string(&[T(f64::NAN), T(f64::INFINITY), T(f64::NEG_INFINITY), T(1.5)]).unwrap();
+        assert_eq!(j, r#"["NaN","Infinity","-Infinity",1.5]"#);
+        let v: Vec<T> = serde_json::from_str(r#"["NaN","Infinity","-Infinity",1.5,null]"#).unwrap();
+        assert!(v[0].0.is_nan() && v[1].0 == f64::INFINITY && v[2].0 == f64::NEG_INFINITY && v[3].0 == 1.5 && v[4].0.is_nan());
+    }
     use crate::numparse::parse_text;
 
     fn rd(s: &str) -> RunData {

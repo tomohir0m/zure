@@ -126,6 +126,11 @@ pub struct Build {
     pub baseline: bool,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// Own sources and include directories (default: the project's), e.g. a rewrite
+    #[serde(default)]
+    pub sources: Option<Vec<String>>,
+    #[serde(default)]
+    pub include: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize, serde::Serialize)]
@@ -263,6 +268,9 @@ impl Config {
         if self.project.build.is_some() && self.project.exe.is_none() {
             bail!("project.exe is required with project.build");
         }
+        if self.project.build.is_some() && self.builds.iter().any(|b| b.sources.is_some() || b.include.is_some()) {
+            bail!("build.sources / build.include cannot be used with project.build");
+        }
         for o in &self.project.outputs {
             let f = o.spec().format.unwrap_or_default();
             if !["", "text", "raw", "unformatted", "ncdump", "h5dump"].contains(&f.as_str()) {
@@ -338,8 +346,34 @@ impl Config {
     }
 
     pub fn sources(&self) -> Result<Vec<PathBuf>> {
+        self.glob_sources(&self.project.sources)
+    }
+
+    /// Sources of build `i`: its own, else the project's.
+    pub fn sources_of(&self, i: usize) -> Result<Vec<PathBuf>> {
+        match &self.builds[i].sources {
+            Some(s) => self.glob_sources(s),
+            None => self.sources(),
+        }
+    }
+
+    pub fn include_dirs_of(&self, i: usize) -> Vec<PathBuf> {
+        match &self.builds[i].include {
+            Some(v) => v.iter().map(|d| self.root.join(d)).collect(),
+            None => self.include_dirs(),
+        }
+    }
+
+    /// Builds `i` and `j` compile the same sources.
+    pub fn same_sources(&self, i: usize, j: usize) -> bool {
+        let (a, b) = (&self.builds[i], &self.builds[j]);
+        let eq = |x: &Option<Vec<String>>, y: &Option<Vec<String>>, d: &Vec<String>| x.as_ref().unwrap_or(d) == y.as_ref().unwrap_or(d);
+        eq(&a.sources, &b.sources, &self.project.sources) && eq(&a.include, &b.include, &self.project.include)
+    }
+
+    fn glob_sources(&self, pats: &[String]) -> Result<Vec<PathBuf>> {
         let mut out = Vec::new();
-        for pat in &self.project.sources {
+        for pat in pats {
             let full = self.root.join(pat);
             let s = full.to_string_lossy().replace('\\', "/");
             let mut hit = false;
