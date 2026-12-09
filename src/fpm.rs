@@ -19,7 +19,7 @@ pub struct Fpm {
     pub link: Vec<String>,
 }
 
-const EXTS: [&str; 6] = ["f90", "F90", "f", "F", "f95", "F95"];
+const EXTS: [&str; 12] = ["f90", "F90", "f", "F", "f95", "F95", "f03", "F03", "f08", "F08", "for", "FOR"];
 
 fn strs(v: Option<&toml::Value>) -> Vec<String> {
     match v {
@@ -33,7 +33,7 @@ fn strs(v: Option<&toml::Value>) -> Vec<String> {
 fn tree_globs(root: &Path, dir: &str) -> Vec<String> {
     EXTS.iter()
         .map(|e| format!("{dir}/**/*.{e}"))
-        .filter(|g| glob::glob(&root.join(g).to_string_lossy()).map(|mut x| x.next().is_some()).unwrap_or(false))
+        .filter(|g| glob::glob(&root.join(g).to_string_lossy().replace('\\', "/")).map(|mut x| x.next().is_some()).unwrap_or(false))
         .collect()
 }
 

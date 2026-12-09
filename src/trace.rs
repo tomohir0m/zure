@@ -171,7 +171,12 @@ pub struct TraceResult {
 pub struct Growth {
     pub from: u64,
     pub to: u64,
+    /// `Infinity` where a value became NaN or Inf on one side
+    #[serde(with = "crate::compare::jf64v")]
     pub rel: Vec<f64>,
+    /// first difference, on the scale of `rel` (0 if none is finite)
+    #[serde(default)]
+    pub first: f64,
     /// judged on finer spans than `rel`
     #[serde(default)]
     pub shape: Option<Shape>,
@@ -187,10 +192,15 @@ pub enum Shape {
     Steady { decades: f64 },
     /// jumps by this many decades around this record (a branch taken differently, a bug)
     Jump { decades: f64, record: u64 },
+    /// a value becomes NaN or Inf on one side around this record
+    NonFinite { record: u64 },
 }
 
 /// Shape of the largest difference per span of `width` records from record `from`.
 fn shape_of(spans: &[f64], from: u64, width: u64) -> Option<Shape> {
+    if let Some(j) = spans.iter().position(|v| v.is_infinite()) {
+        return Some(Shape::NonFinite { record: from + j as u64 * width });
+    }
     let first = spans.iter().position(|v| *v > 0.0)?;
     // running maximum, in decades
     let mut run = Vec::new();
@@ -218,8 +228,14 @@ const GROWTH_TAIL: u64 = 1_000_000;
 struct GrowthAcc {
     start: Option<u64>,
     width: u64,
+    /// -1 for spans without a record (entries are not added)
     spans: Vec<f64>,
     last: u64,
+}
+
+/// Largest of spans, -1 if none was recorded.
+fn span_max(v: &[f64]) -> f64 {
+    v.iter().fold(-1.0f64, |m, x| m.max(*x))
 }
 
 impl GrowthAcc {
@@ -232,12 +248,12 @@ impl GrowthAcc {
         let mut k = ((rec - st) / self.width) as usize;
         while k >= 1024 {
             // halve the resolution
-            self.spans = self.spans.chunks(2).map(|c| c.iter().fold(0.0f64, |m, v| m.max(*v))).collect();
+            self.spans = self.spans.chunks(2).map(span_max).collect();
             self.width *= 2;
             k = ((rec - st) / self.width) as usize;
         }
         if self.spans.len() <= k {
-            self.spans.resize(k + 1, 0.0);
+            self.spans.resize(k + 1, -1.0);
         }
         self.spans[k] = self.spans[k].max(rel);
         self.last = rec;
@@ -246,34 +262,33 @@ impl GrowthAcc {
     fn finish(self, n: usize) -> Option<Growth> {
         let from = self.start?;
         let shape = shape_of(&self.spans, from, self.width);
+        let first = self.spans.iter().cloned().find(|v| *v > 0.0 && v.is_finite()).unwrap_or(0.0);
         let k = self.spans.len();
-        let rel = if k <= n {
-            self.spans
-        } else {
-            (0..n).map(|j| self.spans[j * k / n..(j + 1) * k / n].iter().fold(0.0f64, |m, v| m.max(*v))).collect()
-        };
-        Some(Growth { from, to: self.last, rel, shape })
+        let rel: Vec<f64> = if k <= n { self.spans } else { (0..n).map(|j| span_max(&self.spans[j * k / n..(j + 1) * k / n])).collect() };
+        // spans without a record are left out
+        let rel = rel.into_iter().filter(|v| *v >= 0.0).collect();
+        Some(Growth { from, to: self.last, rel, first, shape })
     }
 }
 
-/// Largest difference beyond `ulp_tol` in a record relative to its variable's largest value,
-/// so elements near zero do not dominate (0 if none). Entries are left out: output arguments
-/// hold uninitialized values there.
+/// Largest difference beyond `ulp_tol` in a record relative to its variable's largest value
+/// on either side, so elements near zero do not dominate (0 if none; Infinity if a value is NaN
+/// or Inf on one side only). For exits and loop records: entries hold uninitialized outputs.
 fn record_rel(a: &Event, b: &Event, ulp_tol: u64, f32: bool) -> f64 {
     let mut m = 0.0f64;
-    if a.tag == 'E' {
-        return m;
-    }
     for (x, y) in a.vars.iter().zip(&b.vars) {
         if let (Some(va), Some(vb)) = (values(x), values(y)) {
-            let scale = va.iter().filter(|v| v.is_finite()).fold(0.0f64, |m, v| m.max(v.abs()));
-            if scale == 0.0 {
-                continue;
-            }
+            let scale = va.iter().chain(&vb).filter(|v| v.is_finite()).fold(0.0f64, |m, v| m.max(v.abs()));
             for (p, q) in va.iter().zip(&vb) {
                 let e = err(*p, *q, f32);
+                if e.ulp <= ulp_tol {
+                    continue;
+                }
+                if p.is_finite() != q.is_finite() {
+                    return f64::INFINITY;
+                }
                 let r = e.abs / scale;
-                if e.ulp > ulp_tol && r.is_finite() {
+                if scale > 0.0 && r.is_finite() {
                     m = m.max(r);
                 }
             }
@@ -378,21 +393,28 @@ impl Loose {
         Self { common, ..Default::default() }
     }
 
-    /// A's name of B's unit `u`.
-    pub fn unit<'a>(&'a self, u: &'a str) -> &'a str {
-        self.units.get(u).map_or(u, |x| x.as_str())
+    /// A's name of B's unit `u`; None for a B unit that keeps a name given to a renamed one
+    /// (a compatibility wrapper around the new routine).
+    pub fn unit<'a>(&'a self, u: &'a str) -> Option<&'a str> {
+        match self.units.get(u) {
+            Some(a) => Some(a),
+            None if self.units.values().any(|a| a == u) => None,
+            None => Some(u),
+        }
     }
 
-    /// B's variable key in A's names, inside A's unit `unit`.
-    fn var(&self, unit: &str, key: &str) -> String {
+    /// B's variable key in A's names, inside A's unit `unit`; None for a B variable that keeps
+    /// a name given to a renamed one.
+    fn var(&self, unit: &str, key: &str) -> Option<String> {
         let (base, rest) = key.split_at(key.find('%').unwrap_or(key.len()));
         if base.is_empty() || base == "=" {
-            return key.to_string();
+            return Some(key.to_string());
         }
-        match self.vars.get(&format!("{unit}:{base}")).or_else(|| self.vars.get(base)) {
-            Some(a) => format!("{a}{rest}"),
-            None => key.to_string(),
+        if let Some(a) = self.vars.get(&format!("{unit}:{base}")).or_else(|| self.vars.get(base)) {
+            return Some(format!("{a}{rest}"));
         }
+        let taken = self.vars.iter().any(|(k, a)| a == base && k.split_once(':').map_or(true, |(u, _)| u == unit));
+        (!taken).then(|| key.to_string())
     }
 }
 
@@ -424,7 +446,7 @@ fn truncate(v: &mut Var, n: usize) {
 /// Keep only the variables found in both events (same name, type, kind and size), in A's order.
 fn align(a: &mut Event, b: &mut Event, l: &Loose) {
     let unit = split_probe(&a.name).0.to_string();
-    let mut bv: Vec<Option<(String, Var)>> = b.vars.drain(..).map(|y| Some((l.var(&unit, &loose_key(&y.label)), y))).collect();
+    let mut bv: Vec<Option<(String, Var)>> = b.vars.drain(..).map(|y| l.var(&unit, &loose_key(&y.label)).map(|k| (k, y))).collect();
     let mut va = Vec::new();
     for mut x in a.vars.drain(..) {
         let k = loose_key(&x.label);
@@ -476,11 +498,14 @@ impl Pair {
             *n += 1;
             let Some(l) = loose else { return Ok(Some(e)) };
             let (u, line) = split_probe(&e.name);
-            if rename && l.units.contains_key(u) {
-                e.name = match line {
-                    "" => l.unit(u).to_string(),
-                    _ => format!("{}@{line}", l.unit(u)),
-                };
+            if rename {
+                let Some(a) = l.unit(u) else { continue };
+                if a != u {
+                    e.name = match line {
+                        "" => a.to_string(),
+                        _ => format!("{a}@{line}"),
+                    };
+                }
             }
             if l.common.contains(split_probe(&e.name).0) {
                 return Ok(Some(e));
@@ -859,7 +884,7 @@ pub fn compare_m(
             if tail > GROWTH_TAIL || same_shape(&a, &b).is_some() {
                 break;
             }
-            if a.mode == 2 && b.mode == 2 {
+            if a.mode == 2 && b.mode == 2 && a.tag != 'E' {
                 growth.add(n + tail, record_rel(&a, &b, ulp_tol, tol.f32));
             }
             continue;
@@ -869,7 +894,7 @@ pub fn compare_m(
             res.divergence = Some(format!("record {}: {d}", res.records));
             break;
         }
-        if a.mode == 2 && b.mode == 2 {
+        if a.mode == 2 && b.mode == 2 && a.tag != 'E' {
             growth.add(res.records, record_rel(&a, &b, ulp_tol, tol.f32));
         }
         let call = if a.tag == 'E' {
@@ -1203,6 +1228,43 @@ mod tests {
         assert!(x.rel.windows(2).all(|w| w[0] <= w[1]));
         assert!(GrowthAcc::default().finish(48).is_none());
         assert!(matches!(x.shape, Some(Shape::Steady { decades }) if decades > 2.5 && decades < 3.3), "{:?}", x.shape);
+        // exits only (every other record): no empty spans in between; NaN from record 9
+        let mut g = GrowthAcc::default();
+        for r in (2..=20u64).step_by(2) {
+            g.add(r, if r < 9 { 1e-15 * r as f64 } else { f64::INFINITY });
+        }
+        let x = g.finish(48).unwrap();
+        assert_eq!(x.rel.len(), 10);
+        assert_eq!(x.shape, Some(Shape::NonFinite { record: 10 }));
+        let j = serde_json::to_string(&x).unwrap();
+        assert!(j.contains("\"Infinity\"") && j.contains("\"kind\":\"nonfinite\""), "{j}");
+    }
+
+    fn fv(l: &str, vals: &[f64]) -> Var {
+        let bytes = vals.iter().flat_map(|v| v.to_ne_bytes()).collect();
+        Var { label: l.into(), code: 1, n: vals.len(), esz: 8, data: Data::Full { esz: 8, bytes } }
+    }
+
+    #[test]
+    fn record_rel_scale_and_non_finite() {
+        let ev = |vars: Vec<Var>| Event { mode: 2, tag: 'X', name: "S".into(), vars };
+        // a zero baseline is measured against the other side
+        assert_eq!(record_rel(&ev(vec![fv("A", &[1.0, 0.0])]), &ev(vec![fv("A", &[1.0, 1e-15])]), 0, false), 1e-15);
+        assert_eq!(record_rel(&ev(vec![fv("A", &[0.0])]), &ev(vec![fv("A", &[2.0])]), 0, false), 1.0);
+        assert_eq!(record_rel(&ev(vec![fv("A", &[1.0])]), &ev(vec![fv("A", &[f64::NAN])]), 0, false), f64::INFINITY);
+        assert_eq!(record_rel(&ev(vec![fv("A", &[f64::NAN])]), &ev(vec![fv("A", &[f64::NAN])]), 0, false), 0.0);
+    }
+
+    #[test]
+    fn loose_kept_old_names() {
+        let mut l = Loose::new(["FOO".to_string()].into());
+        l.units.insert("FOO_NEW".into(), "FOO".into());
+        l.vars.insert("FOO:Z".into(), "X".into());
+        assert_eq!((l.unit("FOO_NEW"), l.unit("FOO"), l.unit("BAR")), (Some("FOO"), None, Some("BAR")));
+        assert_eq!(l.var("FOO", "Z"), Some("X".into()));
+        // B's own X keeps the name given to Z: not paired
+        assert_eq!(l.var("FOO", "X"), None);
+        assert_eq!(l.var("OTHER", "X"), Some("X".into()));
     }
 
     #[test]

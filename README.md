@@ -122,7 +122,7 @@ vars = { "DGEFA:IPVT" = "piv", N = "n_rows" }   # in one routine, or in all
 assumed_size = true                  # V(*) rewritten as v(:): compare the elements both record
 ```
 
-An assumed-size array records only its first `locate.assumed_size` elements, so with `assumed_size = true` it is compared with the whole array on those elements, in the full-value pass only (digests cover different elements). Arrays whose size changed otherwise are not matched.
+An assumed-size array records only its first `locate.assumed_size` elements, so with `assumed_size = true` it is compared with the whole array on those elements, in the full-value pass only (digests cover different elements): when the digests agree, `zure locate` compares values from the start, and `zure diff --loose` suggests recording both with `--from 1`. Arrays whose size changed otherwise are not matched. A routine or variable of the rewrite that keeps the old name of a renamed one (a compatibility wrapper) is skipped.
 
 ### fpm packages
 
@@ -250,11 +250,11 @@ How values are compared, in outputs and in traces:
   - Drift at entry: the cause is a value computed earlier by the caller
   - A difference at entry in a variable is ignored if that variable matches at the same call's exit: the value was not used (output-only argument, uninitialized work array)
 - Both the first bit difference and the first point beyond tolerance are shown
-- Growth: after the first point beyond tolerance zure keeps reading the trace (up to a million more records) and shows how the difference grows as a log-scale sparkline of the largest difference in each span of records, relative to each variable's largest value (exits and loop records; entries hold uninitialized outputs). It tells a difference that grows steadily over many decades (rounding amplified: chaotic or ill-conditioned) from one that jumps at one point (a branch taken differently, a bug):
+- Growth: after the first point beyond tolerance zure keeps reading the trace (up to a million more records) and shows how the difference grows as a log-scale sparkline of the largest difference in each span of records, relative to each variable's largest value (exits and loop records; entries hold uninitialized outputs). It tells a difference that grows steadily over many decades (rounding amplified: chaotic or ill-conditioned) from one that jumps at one point (a branch taken differently, a bug) and one that becomes NaN or Inf on one side (`×`):
 
   ```
-  growth: ▁▁▁▁▁▁▁▁▁▁▂▂▂▂▂▂▃▃▃▃▃▄▄▄▄▄▄▅▅▅▅▅▆▆▆▇▆▇▇▇▇▇██████  rel 2.0e-16 → 9.3e0, records 7–50000
-    grows steadily over 15 decades: rounding amplified (chaotic or ill-conditioned)
+  growth: ▁▁▁▁▁▁▁▁▁▁▂▂▂▂▂▂▃▃▃▃▄▄▄▄▄▅▅▅▅▅▆▆▆▆▆▇▇▇▇▇████████  rel 4.2e-16 → 2.0e0, records 7–50000
+    grows steadily over 16 decades: rounding amplified (chaotic or ill-conditioned)
   ```
 - If instrumentation makes the drift vanish (a heisenbug from changed optimization), zure retries with the culprit files left uninstrumented and shows the drift at the calls into them
 - Loop search: when the drift arises inside a subroutine, a record is added after each top-level `DO` loop of it (block and labeled `DO`, shared terminators, after `!$omp end parallel do`), with the subroutine's variables and the locals assigned in its loops, plus one at entry. Only the culprit call is recorded in full; the loop reported is the first after which a differing value has changed, so unused inputs and uninitialized work arrays are not reported. Records sit outside loops, so loop vectorization is kept

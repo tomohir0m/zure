@@ -104,6 +104,22 @@ pub mod jf64 {
     }
 }
 
+/// `Vec<f64>` with non-finite values as in `jf64`.
+pub mod jf64v {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    struct J(#[serde(with = "super::jf64")] f64);
+
+    pub fn serialize<S: Serializer>(v: &[f64], s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(v.iter().map(|x| J(*x)))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<f64>, D::Error> {
+        Ok(Vec::<J>::deserialize(d)?.into_iter().map(|j| j.0).collect())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VDiff {
     pub output: String,

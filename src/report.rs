@@ -63,10 +63,11 @@ pub fn hit_text(h: &Hit) -> String {
     )
 }
 
-/// Log-scale sparkline of the growth; `·` where nothing differs.
+/// Log-scale sparkline of the growth; `·` where nothing differs, `×` where a value is NaN or Inf
+/// on one side.
 pub fn sparkline(g: &Growth) -> String {
     const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
-    let logs: Vec<f64> = g.rel.iter().filter(|v| **v > 0.0).map(|v| v.log10()).collect();
+    let logs: Vec<f64> = g.rel.iter().filter(|v| **v > 0.0 && v.is_finite()).map(|v| v.log10()).collect();
     let hi = logs.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
     // at least three decades high, so small wobbles stay small
     let lo = logs.iter().cloned().fold(f64::INFINITY, f64::min).min(hi - 3.0);
@@ -74,21 +75,33 @@ pub fn sparkline(g: &Growth) -> String {
         .iter()
         .map(|v| match *v {
             x if x <= 0.0 => '·',
-            x => BARS[(((x.log10() - lo) / (hi - lo)) * 7.0).round() as usize],
+            x if !x.is_finite() => '×',
+            x => BARS[(((x.log10() - lo) / (hi - lo)) * 7.0).round().clamp(0.0, 7.0) as usize],
         })
         .collect()
 }
 
-fn growth_text(g: &Growth, first: Option<f64>) -> Option<String> {
-    let nz = || g.rel.iter().cloned().filter(|v| *v > 0.0);
-    let (first, peak) = (first.filter(|x| *x > 0.0).or(nz().next())?, nz().fold(0.0f64, f64::max));
+fn decades(d: f64) -> String {
+    match d.round() as i64 {
+        1 => "1 decade".into(),
+        n => format!("{n} decades"),
+    }
+}
+
+fn growth_text(g: &Growth) -> Option<String> {
+    let nz = || g.rel.iter().cloned().filter(|v| *v > 0.0 && v.is_finite());
     let what = match g.shape.as_ref()? {
         Shape::Flat => "stays near the first difference".to_string(),
-        Shape::Steady { decades } => format!("grows steadily over {decades:.0} decades: rounding amplified (chaotic or ill-conditioned)"),
-        Shape::Jump { decades, record } => format!("jumps by {decades:.0} decades around record {record}: a branch taken differently or a bug"),
+        Shape::Steady { decades: d } => format!("grows steadily over {}: rounding amplified (chaotic or ill-conditioned)", decades(*d)),
+        Shape::Jump { decades: d, record } => format!("jumps by {} around record {record}: a branch taken differently or a bug", decades(*d)),
+        Shape::NonFinite { record } => format!("a value becomes NaN or Inf on one side around record {record}"),
     };
-    Some(format!("growth: {}  rel {} → {}, records {}–{}
-  {what}", sparkline(g), sci(first), sci(peak), g.from, g.to))
+    // both ends on the same scale as the sparkline
+    let range = match Some(g.first).filter(|f| *f > 0.0).or(nz().next()) {
+        Some(f) => format!("  rel {} → {},", sci(f), sci(nz().fold(0.0f64, f64::max))),
+        None => ",".into(),
+    };
+    Some(format!("growth: {}{range} records {}–{}\n  {what}", sparkline(g), g.from, g.to))
 }
 
 /// `growth`: show how the difference grows (not for identical outputs, where differences in
@@ -111,8 +124,7 @@ pub fn trace_text(t: &TraceResult, growth: bool) -> String {
         let _ = writeln!(s, "(trace truncated at locate.trace_limit)");
     }
     let _ = writeln!(s, "{} trace records compared", t.records);
-    let first = t.first_diff.as_ref().map(|h| h.rel);
-    if let Some(g) = t.growth.as_ref().filter(|_| growth).and_then(|g| growth_text(g, first)) {
+    if let Some(g) = t.growth.as_ref().filter(|_| growth).and_then(growth_text) {
         let _ = writeln!(s, "{g}");
     }
     s
@@ -193,12 +205,11 @@ pub fn hints(cfg: &Config, bi: usize, ti: usize, r: &LocateReport) -> Vec<String
     }
     if let Some(t) = &r.trace {
         if let (Some(f), Some(s)) = (&t.first_diff, &t.first_significant) {
-            let jump = t.growth.as_ref().and_then(|g| match g.shape {
-                Some(Shape::Jump { record, .. }) => Some(record),
-                _ => None,
-            });
-            if let (Some(rec), Verdict::Zure) = (jump, r.verdict) {
-                v.push(format!("the difference jumps around trace record {rec}: compare the branches taken there"));
+            let shape = t.growth.as_ref().and_then(|g| g.shape.clone());
+            if let (Some(Shape::Jump { record, .. }), Verdict::Zure) = (&shape, r.verdict) {
+                v.push(format!("the difference jumps around trace record {record}: compare the branches taken there"));
+            } else if let (Some(Shape::NonFinite { record }), Verdict::Zure) = (&shape, r.verdict) {
+                v.push(format!("a value becomes NaN or Inf around trace record {record}: look for a division by zero, overflow or an invalid argument there"));
             } else if s.record > f.record && r.verdict == Verdict::Zure {
                 v.push(
                     "tiny first difference grows over time: the computation amplifies rounding (chaotic or ill-conditioned); compare statistics rather than trajectories, or accept it as noise"
@@ -296,8 +307,12 @@ mod tests {
 
     #[test]
     fn growth_sparkline() {
-        let g = |rel: Vec<f64>| Growth { from: 1, to: rel.len() as u64, rel, shape: None };
+        let g = |rel: Vec<f64>| Growth { from: 1, to: rel.len() as u64, rel, first: 0.0, shape: None };
         assert_eq!(sparkline(&g(vec![0.0, 1e-16, 1e-15, 1e-12])), "·▁▃█");
         assert_eq!(sparkline(&g(vec![1e-16, 2e-16])), "▇█");
+        assert_eq!(sparkline(&g(vec![1e-15, f64::INFINITY])), "█×");
+        assert_eq!(decades(1.2), "1 decade");
+        let t = growth_text(&Growth { from: 2, to: 4, rel: vec![f64::INFINITY], first: 0.0, shape: Some(Shape::NonFinite { record: 2 }) }).unwrap();
+        assert!(t.starts_with("growth: ×, records 2–4"), "{t}");
     }
 }

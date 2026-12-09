@@ -14,13 +14,19 @@ jobs:
       - name: Install zure
         run: |
           n=zure-$ZURE-x86_64-linux-musl
-          curl -sL https://github.com/tomohir0m/zure/releases/download/$ZURE/$n.tar.gz | tar xz
+          curl -fsSL https://github.com/tomohir0m/zure/releases/download/$ZURE/$n.tar.gz | tar xz
           echo "$PWD/$n" >> "$GITHUB_PATH"
       - name: Compare builds
         run: |
           set +e
-          zure run -q --json > zure.json
+          zure run -q --json > zure.json 2> zure.err
           code=$?
+          cat zure.err >&2
+          if [ ! -s zure.json ]; then
+            # configuration error or the baseline failed
+            { echo "## zure"; echo; echo "zure run failed (exit $code):"; echo; echo '```'; tail -n 20 zure.err; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+            exit $code
+          fi
           {
             echo "## zure"
             echo

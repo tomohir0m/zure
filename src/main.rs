@@ -246,7 +246,10 @@ fn init(path: &Path) -> Result<()> {
         .replace("BUILDS\n", &builds);
     if let Some(f) = &fpm {
         text = text.replacen("run = \"{exe}\"\n", &fpm_project(f), 1);
-        println!("read fpm.toml: program {}", f.exe);
+        match f.exe.as_str() {
+            "" => println!("read fpm.toml: no program found; add the program's main source to sources in zure.toml"),
+            e => println!("read fpm.toml: program {e}"),
+        }
     }
     std::fs::write(path, text)?;
     println!("wrote {}", path.display());
@@ -264,12 +267,16 @@ fn fpm_project(f: &fpm::Fpm) -> String {
     if !f.link.is_empty() && f.deps.is_empty() {
         s += &format!("link_flags = [{}]\n", q(&f.link.iter().map(|l| format!("-l{l}")).collect::<Vec<_>>()));
     }
+    if f.exe.is_empty() {
+        s += "# no program in fpm.toml (library only): add the main source of a program that uses it\n";
+    }
     if !f.others.is_empty() {
         s += &format!("# other programs of the package: {} (replace the last source to compare one)\n", f.others.join(", "));
     }
     if !f.deps.is_empty() {
         // dependencies are fetched and built by fpm: build through it
-        let exe = if cfg!(windows) { format!("{}.exe", f.exe) } else { f.exe.clone() };
+        let name = if f.exe.is_empty() { "PROGRAM" } else { &f.exe };
+        let exe = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
         s += &format!(
             "# dependencies ({}): fpm builds the program\nbuild = \"fpm install --prefix zure-bin\"   # compiler and flags from FPM_FC / FPM_FFLAGS\nexe = \"zure-bin/bin/{exe}\"\nexclude = [\"build\", \"zure-bin\"]\n",
             f.deps.join(", ")
