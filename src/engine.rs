@@ -1137,7 +1137,13 @@ pub fn diff_records(cfg: &Config, a: &Path, b: &Path, loose: bool) -> Result<(St
     j["outputs"] = json!({ "verdict": v, "diff": d });
     let (ta, tb) = (a.join("run").join("zure.trace"), b.join("run").join("zure.trace"));
     let rank = cfg.locate.rank;
+    let none = matches!(&m, trace::Match::Loose(c) if c.is_empty());
+    if none {
+        let _ = writeln!(s, "traces not compared: no subroutine or function with the same name in both");
+        j["trace_note"] = json!("no subroutine or function with the same name in both");
+    }
     match ma.from {
+        _ if none => {}
         None => {
             let sc = trace::digest_scan_m(&ta, &tb, rank, &m)?;
             match sc.first {
