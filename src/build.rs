@@ -109,6 +109,7 @@ pub fn compile_all(
         keys[i] = h.0;
     }
     let dirs: Vec<PathBuf> = keys.iter().map(|k| cache.join(format!("{k:016x}"))).collect();
+    let reach = closure(deps);
     let max = level.iter().copied().max().unwrap_or(0);
     for lv in 0..=max {
         let todo: Vec<usize> = (0..n).filter(|&i| level[i] == lv).collect();
@@ -127,7 +128,7 @@ pub fn compile_all(
                         break;
                     }
                     let i = todo[k];
-                    let depdirs: Vec<&Path> = deps[i].iter().map(|&d| dirs[d].as_path()).collect();
+                    let depdirs: Vec<&Path> = reach[i].iter().map(|&d| dirs[d].as_path()).collect();
                     if let Err(e) = compile_one(tc, &srcs[i], &dirs[i], &depdirs, incs) {
                         *err.lock().unwrap() = Some(e);
                     }
@@ -139,6 +140,24 @@ pub fn compile_all(
         }
     }
     Ok(dirs.iter().map(|d| d.join("o.o")).collect())
+}
+
+/// Direct and indirect deps: flang/ifx .mod files refer to the modules they USE.
+fn closure(deps: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    let mut r: Vec<Vec<usize>> = Vec::with_capacity(deps.len());
+    for (i, ds) in deps.iter().enumerate() {
+        let mut v: Vec<usize> = Vec::new();
+        for &d in ds {
+            v.push(d);
+            if d < i {
+                v.extend(&r[d]);
+            }
+        }
+        v.sort_unstable();
+        v.dedup();
+        r.push(v);
+    }
+    r
 }
 
 /// FNV-1a over length-prefixed parts: stable across toolchains, unlike DefaultHasher.
@@ -593,6 +612,13 @@ mod tests {
     #[test]
     fn split() {
         assert_eq!(shlex(r#"{exe} "a b" c:\x\y '' < in.dat"#), vec!["{exe}", "a b", r"c:\x\y", "", "<", "in.dat"]);
+    }
+
+    #[test]
+    fn transitive_deps() {
+        // 0 <- 1 <- 2, 3 uses 2 and 0
+        let r = closure(&[vec![], vec![0], vec![1], vec![2, 0]]);
+        assert_eq!(r, vec![vec![], vec![0], vec![0, 1], vec![0, 1, 2]]);
     }
 
     #[test]
