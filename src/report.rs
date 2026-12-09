@@ -121,10 +121,11 @@ pub fn locate_text(r: &LocateReport) -> String {
 pub fn hints(cfg: &Config, bi: usize, ti: usize, r: &LocateReport) -> Vec<String> {
     let (b, t) = (&cfg.builds[bi], &cfg.builds[ti]);
     let has = |k: &str| t.flags.iter().any(|f| f.contains(k)) && !b.flags.iter().any(|f| f.contains(k));
+    // the loop search names the routine most precisely
     let unit = r
-        .trace
+        .loop_hit
         .as_ref()
-        .and_then(|t| t.first_diff.as_ref().or(t.first_significant.as_ref()))
+        .or_else(|| r.trace.as_ref().and_then(|t| t.first_diff.as_ref().or(t.first_significant.as_ref())))
         .map(|h| h.culprit.clone())
         .unwrap_or_else(|| "the culprit routine".into());
     let mut v = Vec::new();
