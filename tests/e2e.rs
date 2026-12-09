@@ -98,6 +98,9 @@ fn examples_locate() {
             assert!(out.contains("→ loop: flux.f, subroutine CALC_FLUX (call #3, after loop at line 4)"), "{out}");
             assert!(out.contains("✓ fix: add ") && out.contains(" to flux.f → ✓"), "{out}");
         }
+        if name == "lorenz" {
+            assert!(out.contains("grows steadily over"), "{out}");
+        }
     }
 }
 
@@ -330,6 +333,7 @@ sources = ["new/prog.f90"]
     assert!(out.contains("subroutine ACC (call #1, exit)") && out.contains("result ACC"), "{out}");
     let j: serde_json::Value = serde_json::from_str(&sh(zure().args(["locate", "new", "--json"]).current_dir(&d))).unwrap();
     assert_eq!(j["trace"]["first_significant"]["unit"], "ACC");
+    assert!(j["trace"]["growth"]["rel"].as_array().is_some_and(|v| !v.is_empty()), "{j}");
     let o = zure().args(["run", "-q", "--json"]).current_dir(&d).output().unwrap();
     let j: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(j["builds"][2]["verdict"], "Zure");

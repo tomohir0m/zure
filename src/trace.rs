@@ -160,6 +160,126 @@ pub struct TraceResult {
     /// records compared with values
     #[serde(default)]
     pub full: u64,
+    /// largest relative difference over the records, from the first difference on
+    #[serde(default)]
+    pub growth: Option<Growth>,
+}
+
+/// How the difference grows: the largest difference, relative to the variable's largest value,
+/// in each of equal spans of records `from..=to` (0 where nothing differs).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Growth {
+    pub from: u64,
+    pub to: u64,
+    pub rel: Vec<f64>,
+    /// judged on finer spans than `rel`
+    #[serde(default)]
+    pub shape: Option<Shape>,
+}
+
+/// How the difference grows.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase", tag = "kind")]
+pub enum Shape {
+    /// stays within a decade of the first difference
+    Flat,
+    /// rises steadily over this many decades (rounding amplified)
+    Steady { decades: f64 },
+    /// jumps by this many decades around this record (a branch taken differently, a bug)
+    Jump { decades: f64, record: u64 },
+}
+
+/// Shape of the largest difference per span of `width` records from record `from`.
+fn shape_of(spans: &[f64], from: u64, width: u64) -> Option<Shape> {
+    let first = spans.iter().position(|v| *v > 0.0)?;
+    // running maximum, in decades
+    let mut run = Vec::new();
+    let mut m = 0.0f64;
+    for v in &spans[first..] {
+        m = m.max(*v);
+        run.push(m.log10());
+    }
+    let rise = run.last()? - run[0];
+    if rise < 1.0 {
+        return Some(Shape::Flat);
+    }
+    let (j, d) = run.windows(2).enumerate().map(|(j, w)| (j + 1, w[1] - w[0])).fold((0, 0.0), |a, b| if b.1 > a.1 { b } else { a });
+    if d >= 2.0 && d >= 0.6 * rise {
+        return Some(Shape::Jump { decades: d, record: from + (first + j) as u64 * width });
+    }
+    Some(Shape::Steady { decades: rise })
+}
+
+/// Records read past the first significant difference to see how it grows.
+const GROWTH_TAIL: u64 = 1_000_000;
+
+/// Streaming maximum of the relative difference per span of records.
+#[derive(Default)]
+struct GrowthAcc {
+    start: Option<u64>,
+    width: u64,
+    spans: Vec<f64>,
+    last: u64,
+}
+
+impl GrowthAcc {
+    fn add(&mut self, rec: u64, rel: f64) {
+        let Some(st) = self.start.or((rel > 0.0).then_some(rec)) else { return };
+        if self.start.is_none() {
+            self.start = Some(st);
+            self.width = 1;
+        }
+        let mut k = ((rec - st) / self.width) as usize;
+        while k >= 1024 {
+            // halve the resolution
+            self.spans = self.spans.chunks(2).map(|c| c.iter().fold(0.0f64, |m, v| m.max(*v))).collect();
+            self.width *= 2;
+            k = ((rec - st) / self.width) as usize;
+        }
+        if self.spans.len() <= k {
+            self.spans.resize(k + 1, 0.0);
+        }
+        self.spans[k] = self.spans[k].max(rel);
+        self.last = rec;
+    }
+
+    fn finish(self, n: usize) -> Option<Growth> {
+        let from = self.start?;
+        let shape = shape_of(&self.spans, from, self.width);
+        let k = self.spans.len();
+        let rel = if k <= n {
+            self.spans
+        } else {
+            (0..n).map(|j| self.spans[j * k / n..(j + 1) * k / n].iter().fold(0.0f64, |m, v| m.max(*v))).collect()
+        };
+        Some(Growth { from, to: self.last, rel, shape })
+    }
+}
+
+/// Largest difference beyond `ulp_tol` in a record relative to its variable's largest value,
+/// so elements near zero do not dominate (0 if none). Entries are left out: output arguments
+/// hold uninitialized values there.
+fn record_rel(a: &Event, b: &Event, ulp_tol: u64, f32: bool) -> f64 {
+    let mut m = 0.0f64;
+    if a.tag == 'E' {
+        return m;
+    }
+    for (x, y) in a.vars.iter().zip(&b.vars) {
+        if let (Some(va), Some(vb)) = (values(x), values(y)) {
+            let scale = va.iter().filter(|v| v.is_finite()).fold(0.0f64, |m, v| m.max(v.abs()));
+            if scale == 0.0 {
+                continue;
+            }
+            for (p, q) in va.iter().zip(&vb) {
+                let e = err(*p, *q, f32);
+                let r = e.abs / scale;
+                if e.ulp > ulp_tol && r.is_finite() {
+                    m = m.max(r);
+                }
+            }
+        }
+    }
+    m
 }
 
 pub fn var_desc(label: &str) -> String {
@@ -706,6 +826,9 @@ pub fn compare_m(
     let mut stack: Vec<(String, u64)> = Vec::new();
     // differing records in order; an entry stays open (Some(depth)) until its exit
     let mut pend: Vec<Held> = Vec::new();
+    let mut growth = GrowthAcc::default();
+    // set when the result is settled: records and trace limit at that point
+    let mut done: Option<(u64, bool)> = None;
     fn commit(res: &mut TraceResult, held: impl Iterator<Item = Held>) {
         for h in held {
             for (_, f, s) in h.vars {
@@ -718,21 +841,36 @@ pub fn compare_m(
             }
         }
     }
+    let mut tail = 0u64;
     loop {
         let (a, b) = match p.next()? {
             (None, None) => break,
             (Some(a), Some(b)) => (a, b),
             _ => {
-                if !p.limited() {
+                if !p.limited() && done.is_none() {
                     res.divergence = Some(format!("trace length differs after {} records", res.records));
                 }
                 break;
             }
         };
+        if let Some((n, _)) = done {
+            // settled: only follow the growth of the difference
+            tail += 1;
+            if tail > GROWTH_TAIL || same_shape(&a, &b).is_some() {
+                break;
+            }
+            if a.mode == 2 && b.mode == 2 {
+                growth.add(n + tail, record_rel(&a, &b, ulp_tol, tol.f32));
+            }
+            continue;
+        }
         res.records += 1;
         if let Some(d) = same_shape(&a, &b) {
             res.divergence = Some(format!("record {}: {d}", res.records));
             break;
+        }
+        if a.mode == 2 && b.mode == 2 {
+            growth.add(res.records, record_rel(&a, &b, ulp_tol, tol.f32));
         }
         let call = if a.tag == 'E' {
             let c = calls.entry(a.name.clone()).or_insert(0);
@@ -890,7 +1028,8 @@ pub fn compare_m(
             let k = pend.iter().position(|h| h.open.is_some()).unwrap_or(pend.len());
             commit(&mut res, pend.drain(..k));
             if res.first_significant.is_some() {
-                break;
+                done = Some((res.records, p.limited()));
+                continue;
             }
         }
         if a.tag == 'E' {
@@ -900,7 +1039,8 @@ pub fn compare_m(
         }
     }
     commit(&mut res, pend.into_iter());
-    res.truncated = p.limited();
+    res.truncated = done.map_or(p.limited(), |d| d.1);
+    res.growth = growth.finish(48);
     Ok(res)
 }
 
@@ -1048,6 +1188,30 @@ mod tests {
 
     fn loose(units: &[&str]) -> Match {
         Match::Loose(Loose::new(units.iter().map(|u| u.to_string()).collect()))
+    }
+
+    #[test]
+    fn growth_spans() {
+        let mut g = GrowthAcc::default();
+        g.add(1, 0.0);
+        for r in 3..=5000u64 {
+            g.add(r, r as f64);
+        }
+        let x = g.finish(48).unwrap();
+        assert_eq!((x.from, x.to, x.rel.len()), (3, 5000, 48));
+        assert_eq!(*x.rel.last().unwrap(), 5000.0);
+        assert!(x.rel.windows(2).all(|w| w[0] <= w[1]));
+        assert!(GrowthAcc::default().finish(48).is_none());
+        assert!(matches!(x.shape, Some(Shape::Steady { decades }) if decades > 2.5 && decades < 3.3), "{:?}", x.shape);
+    }
+
+    #[test]
+    fn growth_shapes() {
+        assert_eq!(shape_of(&[1e-16, 2e-16, 1e-16], 1, 1), Some(Shape::Flat));
+        let steady: Vec<f64> = (0..10).map(|k| 10f64.powi(k - 16)).collect();
+        assert_eq!(shape_of(&steady, 1, 1), Some(Shape::Steady { decades: 9.0 }));
+        assert_eq!(shape_of(&[0.0, 1e-16, 1e-16, 1e-6, 1e-6], 10, 2), Some(Shape::Jump { decades: 10.0, record: 16 }));
+        assert_eq!(shape_of(&[0.0, 0.0], 1, 1), None);
     }
 
     #[test]

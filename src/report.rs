@@ -3,7 +3,7 @@
 use crate::compare::Verdict;
 use crate::config::Config;
 use crate::engine::{LocateReport, Results};
-use crate::trace::{Hit, TraceResult};
+use crate::trace::{Growth, Hit, Shape, TraceResult};
 use std::fmt::Write;
 
 pub fn sci(x: f64) -> String {
@@ -63,7 +63,37 @@ pub fn hit_text(h: &Hit) -> String {
     )
 }
 
-pub fn trace_text(t: &TraceResult) -> String {
+/// Log-scale sparkline of the growth; `·` where nothing differs.
+pub fn sparkline(g: &Growth) -> String {
+    const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let logs: Vec<f64> = g.rel.iter().filter(|v| **v > 0.0).map(|v| v.log10()).collect();
+    let hi = logs.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+    // at least three decades high, so small wobbles stay small
+    let lo = logs.iter().cloned().fold(f64::INFINITY, f64::min).min(hi - 3.0);
+    g.rel
+        .iter()
+        .map(|v| match *v {
+            x if x <= 0.0 => '·',
+            x => BARS[(((x.log10() - lo) / (hi - lo)) * 7.0).round() as usize],
+        })
+        .collect()
+}
+
+fn growth_text(g: &Growth, first: Option<f64>) -> Option<String> {
+    let nz = || g.rel.iter().cloned().filter(|v| *v > 0.0);
+    let (first, peak) = (first.filter(|x| *x > 0.0).or(nz().next())?, nz().fold(0.0f64, f64::max));
+    let what = match g.shape.as_ref()? {
+        Shape::Flat => "stays near the first difference".to_string(),
+        Shape::Steady { decades } => format!("grows steadily over {decades:.0} decades: rounding amplified (chaotic or ill-conditioned)"),
+        Shape::Jump { decades, record } => format!("jumps by {decades:.0} decades around record {record}: a branch taken differently or a bug"),
+    };
+    Some(format!("growth: {}  rel {} → {}, records {}–{}
+  {what}", sparkline(g), sci(first), sci(peak), g.from, g.to))
+}
+
+/// `growth`: show how the difference grows (not for identical outputs, where differences in
+/// the trace are uninitialized or unused values)
+pub fn trace_text(t: &TraceResult, growth: bool) -> String {
     let mut s = String::new();
     if let Some(h) = &t.first_diff {
         let _ = writeln!(s, "→ first zure: {}", hit_text(h));
@@ -81,6 +111,10 @@ pub fn trace_text(t: &TraceResult) -> String {
         let _ = writeln!(s, "(trace truncated at locate.trace_limit)");
     }
     let _ = writeln!(s, "{} trace records compared", t.records);
+    let first = t.first_diff.as_ref().map(|h| h.rel);
+    if let Some(g) = t.growth.as_ref().filter(|_| growth).and_then(|g| growth_text(g, first)) {
+        let _ = writeln!(s, "{g}");
+    }
     s
 }
 
@@ -94,7 +128,7 @@ pub fn locate_text(r: &LocateReport) -> String {
         let _ = writeln!(s, "files: {n}");
     }
     if let Some(t) = &r.trace {
-        s += &trace_text(t);
+        s += &trace_text(t, r.verdict != Verdict::Identical);
     }
     if let Some(n) = &r.trace_note {
         let _ = writeln!(s, "note: {n}");
@@ -159,7 +193,13 @@ pub fn hints(cfg: &Config, bi: usize, ti: usize, r: &LocateReport) -> Vec<String
     }
     if let Some(t) = &r.trace {
         if let (Some(f), Some(s)) = (&t.first_diff, &t.first_significant) {
-            if s.record > f.record && r.verdict == Verdict::Zure {
+            let jump = t.growth.as_ref().and_then(|g| match g.shape {
+                Some(Shape::Jump { record, .. }) => Some(record),
+                _ => None,
+            });
+            if let (Some(rec), Verdict::Zure) = (jump, r.verdict) {
+                v.push(format!("the difference jumps around trace record {rec}: compare the branches taken there"));
+            } else if s.record > f.record && r.verdict == Verdict::Zure {
                 v.push(
                     "tiny first difference grows over time: the computation amplifies rounding (chaotic or ill-conditioned); compare statistics rather than trajectories, or accept it as noise"
                         .into(),
@@ -248,4 +288,16 @@ pub fn markdown(cfg: &Config, r: &Results) -> String {
     }
     let _ = cfg;
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn growth_sparkline() {
+        let g = |rel: Vec<f64>| Growth { from: 1, to: rel.len() as u64, rel, shape: None };
+        assert_eq!(sparkline(&g(vec![0.0, 1e-16, 1e-15, 1e-12])), "·▁▃█");
+        assert_eq!(sparkline(&g(vec![1e-16, 2e-16])), "▇█");
+    }
 }

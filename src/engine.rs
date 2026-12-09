@@ -1198,7 +1198,7 @@ pub fn diff_records(cfg: &Config, a: &Path, b: &Path, loose: bool) -> Result<(St
         Some(_) => {
             let units: HashMap<String, UnitInfo> = ma.units.iter().map(|u| (u.name.clone(), u.clone())).collect();
             let r = trace::compare_m(&ta, &tb, rank, &units, cfg.locate.ulp_tol, &tol, &m)?;
-            s += &crate::report::trace_text(&r);
+            s += &crate::report::trace_text(&r, v != Verdict::Identical);
             if r.full == 0 && r.divergence.is_none() {
                 let _ = writeln!(s, "warning: no records compared with values: the --from records of A and B do not overlap");
             }
