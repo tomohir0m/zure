@@ -379,10 +379,10 @@ pub fn external_build(
     let cmdline = cfg.project.build.as_deref().unwrap_or("").replace("{fc}", &fc).replace("{flags}", &fl);
     let mut c = shell(&cmdline);
     c.current_dir(&tree);
-    for k in ["FC", "F77", "F90"] {
+    for k in ["FC", "F77", "F90", "FPM_FC"] {
         c.env(k, &fc);
     }
-    for k in ["FFLAGS", "FCFLAGS", "F90FLAGS"] {
+    for k in ["FFLAGS", "FCFLAGS", "F90FLAGS", "FPM_FFLAGS"] {
         c.env(k, &fl);
     }
     c.envs(&cfg.project.env).envs(&b.env);

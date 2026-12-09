@@ -3,6 +3,7 @@ mod compare;
 mod config;
 mod engine;
 mod fortran;
+mod fpm;
 mod numparse;
 mod report;
 mod trace;
@@ -12,7 +13,7 @@ use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
 use config::Config;
 use engine::{Ev, Sink};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 #[derive(Parser)]
@@ -195,14 +196,21 @@ fn which(cmd: &str) -> bool {
         .is_ok()
 }
 
-fn init(path: &PathBuf) -> Result<()> {
+fn init(path: &Path) -> Result<()> {
     if path.exists() {
         bail!("{} already exists", path.display());
     }
+    let root = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let fpm = fpm::read(root)?;
     let mut srcs = Vec::new();
-    for pat in ["*.f", "*.for", "*.f90", "src/*.f", "src/*.for", "src/*.f90"] {
-        if glob::glob(pat)?.flatten().next().is_some() {
-            srcs.push(format!("\"{pat}\""));
+    match &fpm {
+        Some(f) => srcs.extend(f.sources.iter().map(|p| format!("\"{p}\""))),
+        None => {
+            for pat in ["*.f", "*.for", "*.f90", "src/*.f", "src/*.for", "src/*.f90"] {
+                if glob::glob(pat)?.flatten().next().is_some() {
+                    srcs.push(format!("\"{pat}\""));
+                }
+            }
         }
     }
     if srcs.is_empty() {
@@ -231,11 +239,41 @@ fn init(path: &PathBuf) -> Result<()> {
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "project".into());
-    let text = config::TEMPLATE
+    let name = fpm.as_ref().map_or(name, |f| f.name.clone());
+    let mut text = config::TEMPLATE
         .replace("NAME", &name)
         .replace("SOURCES", &srcs.join(", "))
         .replace("BUILDS\n", &builds);
+    if let Some(f) = &fpm {
+        text = text.replacen("run = \"{exe}\"\n", &fpm_project(f), 1);
+        println!("read fpm.toml: program {}", f.exe);
+    }
     std::fs::write(path, text)?;
     println!("wrote {}", path.display());
     Ok(())
+}
+
+/// `[project]` lines for an fpm package.
+fn fpm_project(f: &fpm::Fpm) -> String {
+    let q = |v: &[String]| v.iter().map(|x| format!("\"{x}\"")).collect::<Vec<_>>().join(", ");
+    let mut s = String::new();
+    if !f.include.is_empty() {
+        s += &format!("include = [{}]\n", q(&f.include));
+    }
+    // with dependencies fpm links the program
+    if !f.link.is_empty() && f.deps.is_empty() {
+        s += &format!("link_flags = [{}]\n", q(&f.link.iter().map(|l| format!("-l{l}")).collect::<Vec<_>>()));
+    }
+    if !f.others.is_empty() {
+        s += &format!("# other programs of the package: {} (replace the last source to compare one)\n", f.others.join(", "));
+    }
+    if !f.deps.is_empty() {
+        // dependencies are fetched and built by fpm: build through it
+        let exe = if cfg!(windows) { format!("{}.exe", f.exe) } else { f.exe.clone() };
+        s += &format!(
+            "# dependencies ({}): fpm builds the program\nbuild = \"fpm install --prefix zure-bin\"   # compiler and flags from FPM_FC / FPM_FFLAGS\nexe = \"zure-bin/bin/{exe}\"\nexclude = [\"build\", \"zure-bin\"]\n",
+            f.deps.join(", ")
+        );
+    }
+    s + "run = \"{exe}\"\n"
 }

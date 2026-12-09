@@ -72,7 +72,7 @@ pub struct Project {
     #[serde(default)]
     pub include: Vec<String>,
     /// External build command (make, cmake, fpm...). `{fc}` and `{flags}` are substituted;
-    /// FC / FFLAGS / FCFLAGS are also set. Runs in a copy of the project tree.
+    /// FC / FFLAGS / FCFLAGS (and FPM_FC / FPM_FFLAGS) are also set. Runs in a copy of the project tree.
     #[serde(default)]
     pub build: Option<String>,
     /// Executable produced by `build`, relative to the project root.
