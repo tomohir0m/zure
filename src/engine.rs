@@ -634,7 +634,7 @@ fn loop_stage(
 
 /// Locate against a build of other sources (a rewrite): no file search, loop search or fix
 /// flags; the trace compares the routines both have, variables matched by name.
-fn locate_rewrite(cx: &Cx, cxt: &Cx, (bb, tb): (&Build, &Build), ldir: &Path, rep: &mut LocateReport, sink: &Sink) -> Result<()> {
+fn locate_rewrite(cfg: &Config, cx: &Cx, cxt: &Cx, (bb, tb): (&Build, &Build), ldir: &Path, rep: &mut LocateReport, sink: &Sink) -> Result<()> {
     let log = |s: String| sink(Ev::Log(s));
     rep.files_note = Some("different sources: file search skipped".into());
     log("stage 2: subroutine trace (different sources: routines in both, variables by name)".into());
@@ -642,15 +642,17 @@ fn locate_rewrite(cx: &Cx, cxt: &Cx, (bb, tb): (&Build, &Build), ldir: &Path, re
     let (nb, nt) = (cx.files.len(), cxt.files.len());
     let base = traced_exe(cx, bb, &vec![true; nb], &vec![bb.flags.clone(); nb], &bb.flags, &d.join("bexe"), None)?;
     let tgt = traced_exe(cxt, tb, &vec![true; nt], &vec![tb.flags.clone(); nt], &tb.flags, &d.join("texe"), None)?;
-    let names = |t: &Traced| -> HashSet<String> { t.units.iter().map(|u| u.name.clone()).collect() };
-    let common: HashSet<String> = names(&base).intersection(&names(&tgt)).cloned().collect();
+    let mut m = cfg.migration.loose(HashSet::new(), cfg.locate.assumed_size);
+    let ua: HashSet<String> = base.units.iter().map(|u| u.name.clone()).collect();
+    m.common = tgt.units.iter().map(|u| m.unit(&u.name).to_string()).filter(|u| ua.contains(u)).collect();
+    let common = &m.common;
     log(format!("instrumented {} and {} units, {} in both", base.units.len(), tgt.units.len(), common.len()));
     if common.is_empty() {
         rep.trace_note = Some("no subroutine or function with the same name in both sources".into());
         return Ok(());
     }
     let units: HashMap<String, UnitInfo> = base.units.iter().map(|u| (u.name.clone(), u.clone())).collect();
-    let (tr, _) = trace_pair(cx, (&base.exe, bb), (&tgt.exe, tb), &d, &units, sink, &trace::Match::Loose(common))?;
+    let (tr, _) = trace_pair(cx, (&base.exe, bb), (&tgt.exe, tb), &d, &units, sink, &trace::Match::Loose(m.clone()))?;
     let agree = tr.first_diff.is_none() && tr.first_significant.is_none() && tr.divergence.is_none();
     if agree && rep.verdict != Verdict::Identical && !tr.truncated {
         rep.trace_note = Some("the routines in both agree: the difference comes from routines in only one of them or the main program".into());
@@ -720,7 +722,7 @@ pub fn locate(cfg: &Config, target: &str, sink: &Sink) -> Result<LocateReport> {
         log(format!("{tl}: {} — tracing anyway for first difference", verdict.text()));
     }
     if let Some(cxt) = &cxt {
-        locate_rewrite(&cx, cxt, (bb, tb), &ldir, &mut rep, sink)?;
+        locate_rewrite(cfg, &cx, cxt, (bb, tb), &ldir, &mut rep, sink)?;
         rep.hints = crate::report::hints(cfg, bi, ti, &rep);
         let mut res = load_results(cfg).unwrap_or_default();
         res.locates.insert(tl.clone(), rep.clone());
@@ -1096,21 +1098,30 @@ pub fn diff_records(cfg: &Config, a: &Path, b: &Path, loose: bool) -> Result<(St
         let _ = writeln!(s, "warning: recorded with zure {} and {}", ma.zure, mb.zure);
     }
     let m = if loose {
+        let mut lm = cfg.migration.loose(HashSet::new(), cfg.locate.assumed_size);
         let ua: HashSet<&str> = ma.units.iter().map(|u| u.name.as_str()).collect();
-        let ub: HashSet<&str> = mb.units.iter().map(|u| u.name.as_str()).collect();
-        let only = |x: &HashSet<&str>, y: &HashSet<&str>| {
-            let mut v: Vec<&str> = x.difference(y).copied().collect();
+        // B's units by A's names
+        let ub: HashSet<&str> = mb.units.iter().map(|u| lm.unit(&u.name)).collect();
+        let only = |x: &HashSet<&str>, y: &HashSet<&str>, rn: bool| {
+            let mut v: Vec<String> = x.difference(y).map(|u| if rn { cfg.migration.new_unit(u).unwrap_or(u.to_string()) } else { u.to_string() }).collect();
             v.sort();
             v.join(", ")
         };
-        let _ = writeln!(s, "loose: {} units in both", ua.intersection(&ub).count());
-        for (k, o) in [("A", only(&ua, &ub)), ("B", only(&ub, &ua))] {
+        let common: HashSet<String> = ua.intersection(&ub).map(|x| x.to_string()).collect();
+        let _ = writeln!(s, "loose: {} units in both", common.len());
+        for (a, b) in &lm.units {
+            if common.contains(b) {
+                let _ = writeln!(s, "  {b} (A) = {a} (B)");
+            }
+        }
+        for (k, o) in [("A", only(&ua, &ub, false)), ("B", only(&ub, &ua, true))] {
             if !o.is_empty() {
                 let _ = writeln!(s, "  only in {k} (skipped): {o}");
             }
             j[format!("only_in_{}", k.to_ascii_lowercase())] = json!(o.split(", ").filter(|x| !x.is_empty()).collect::<Vec<_>>());
         }
-        trace::Match::Loose(ua.intersection(&ub).map(|x| x.to_string()).collect())
+        lm.common = common;
+        trace::Match::Loose(lm)
     } else {
         if ma.source_hash != mb.source_hash {
             let _ = writeln!(s, "warning: instrumented sources differ (sources or preprocessing); traces may not line up (try --loose)");
@@ -1137,7 +1148,7 @@ pub fn diff_records(cfg: &Config, a: &Path, b: &Path, loose: bool) -> Result<(St
     j["outputs"] = json!({ "verdict": v, "diff": d });
     let (ta, tb) = (a.join("run").join("zure.trace"), b.join("run").join("zure.trace"));
     let rank = cfg.locate.rank;
-    let none = matches!(&m, trace::Match::Loose(c) if c.is_empty());
+    let none = matches!(&m, trace::Match::Loose(l) if l.common.is_empty());
     if none {
         let _ = writeln!(s, "traces not compared: no subroutine or function with the same name in both");
         j["trace_note"] = json!("no subroutine or function with the same name in both");

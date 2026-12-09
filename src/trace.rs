@@ -235,7 +235,45 @@ pub enum Match {
     /// same sources: every event and variable in the same order
     Strict,
     /// rewritten sources: only units in both, variables matched by name
-    Loose(HashSet<String>),
+    Loose(Loose),
+}
+
+/// Pairing of a code (A) with its rewrite (B).
+#[derive(Clone, Default)]
+pub struct Loose {
+    /// units in both, by A's names
+    pub common: HashSet<String>,
+    /// renamed units: B's name -> A's
+    pub units: HashMap<String, String>,
+    /// renamed variables: `UNIT:NAME` or `NAME` (B's) -> A's name
+    pub vars: HashMap<String, String>,
+    /// compare arrays of different sizes on their first elements when the smaller one holds
+    /// this many (an assumed-size array)
+    pub prefix: Option<usize>,
+}
+
+impl Loose {
+    #[cfg(test)]
+    pub fn new(common: HashSet<String>) -> Self {
+        Self { common, ..Default::default() }
+    }
+
+    /// A's name of B's unit `u`.
+    pub fn unit<'a>(&'a self, u: &'a str) -> &'a str {
+        self.units.get(u).map_or(u, |x| x.as_str())
+    }
+
+    /// B's variable key in A's names, inside A's unit `unit`.
+    fn var(&self, unit: &str, key: &str) -> String {
+        let (base, rest) = key.split_at(key.find('%').unwrap_or(key.len()));
+        if base.is_empty() || base == "=" {
+            return key.to_string();
+        }
+        match self.vars.get(&format!("{unit}:{base}")).or_else(|| self.vars.get(base)) {
+            Some(a) => format!("{a}{rest}"),
+            None => key.to_string(),
+        }
+    }
 }
 
 /// Variable name without its storage: COMMON block, module, host, local. Function results
@@ -255,15 +293,36 @@ fn loose_key(label: &str) -> std::borrow::Cow<'_, str> {
     l.split_once("::").map_or(l, |x| x.1).into()
 }
 
+/// First `n` elements of a full-value variable.
+fn truncate(v: &mut Var, n: usize) {
+    if let Data::Full { esz, bytes } = &mut v.data {
+        bytes.truncate(n * *esz);
+        v.n = n;
+    }
+}
+
 /// Keep only the variables found in both events (same name, type, kind and size), in A's order.
-fn align(a: &mut Event, b: &mut Event) {
-    let mut bv: Vec<Option<Var>> = b.vars.drain(..).map(Some).collect();
+fn align(a: &mut Event, b: &mut Event, l: &Loose) {
+    let unit = split_probe(&a.name).0.to_string();
+    let mut bv: Vec<Option<(String, Var)>> = b.vars.drain(..).map(|y| Some((l.var(&unit, &loose_key(&y.label)), y))).collect();
     let mut va = Vec::new();
-    for x in a.vars.drain(..) {
+    for mut x in a.vars.drain(..) {
         let k = loose_key(&x.label);
-        let j = bv.iter().position(|y| y.as_ref().is_some_and(|y| y.code == x.code && y.n == x.n && y.esz == x.esz && loose_key(&y.label) == k));
-        if let Some(j) = j {
-            let mut y = bv[j].take().unwrap();
+        let same = |y: &Var| y.code == x.code && y.esz == x.esz;
+        let j = bv.iter().position(|y| y.as_ref().is_some_and(|(yk, y)| same(y) && y.n == x.n && *yk == k));
+        // an assumed-size array against the whole array: the elements both hold, values only
+        let p = j.is_none().then_some(l.prefix).flatten().and_then(|p| {
+            bv.iter().position(|y| {
+                y.as_ref().is_some_and(|(yk, y)| {
+                    same(y) && *yk == k && y.n != x.n && y.n.min(x.n) == p && matches!((&x.data, &y.data), (Data::Full { .. }, Data::Full { .. }))
+                })
+            })
+        });
+        if let Some(j) = j.or(p) {
+            let (_, mut y) = bv[j].take().unwrap();
+            let n = x.n.min(y.n);
+            truncate(&mut x, n);
+            truncate(&mut y, n);
             y.label = x.label.clone();
             va.push(x);
             b.vars.push(y);
@@ -276,36 +335,45 @@ fn align(a: &mut Event, b: &mut Event) {
 struct Pair {
     ra: Reader,
     rb: Reader,
-    common: Option<HashSet<String>>,
+    loose: Option<Loose>,
     /// events read from each trace, skipped ones included
     raw: (u64, u64),
 }
 
 impl Pair {
     fn open(base: &Path, tgt: &Path, rank: usize, m: &Match) -> Result<Self> {
-        let common = match m {
+        let loose = match m {
             Match::Strict => None,
-            Match::Loose(c) => Some(c.clone()),
+            Match::Loose(l) => Some(l.clone()),
         };
-        Ok(Self { ra: Reader::open(&find_trace(base, rank))?, rb: Reader::open(&find_trace(tgt, rank))?, common, raw: (0, 0) })
+        Ok(Self { ra: Reader::open(&find_trace(base, rank))?, rb: Reader::open(&find_trace(tgt, rank))?, loose, raw: (0, 0) })
     }
 
-    fn pull(r: &mut Reader, common: &Option<HashSet<String>>, n: &mut u64) -> Result<Option<Event>> {
+    /// Next event of a unit in both; B's units renamed to A's names.
+    fn pull(r: &mut Reader, loose: &Option<Loose>, rename: bool, n: &mut u64) -> Result<Option<Event>> {
         loop {
-            let Some(e) = r.next()? else { return Ok(None) };
+            let Some(mut e) = r.next()? else { return Ok(None) };
             *n += 1;
-            if common.as_ref().map_or(true, |c| c.contains(split_probe(&e.name).0)) {
+            let Some(l) = loose else { return Ok(Some(e)) };
+            let (u, line) = split_probe(&e.name);
+            if rename && l.units.contains_key(u) {
+                e.name = match line {
+                    "" => l.unit(u).to_string(),
+                    _ => format!("{}@{line}", l.unit(u)),
+                };
+            }
+            if l.common.contains(split_probe(&e.name).0) {
                 return Ok(Some(e));
             }
         }
     }
 
     fn next(&mut self) -> Result<(Option<Event>, Option<Event>)> {
-        let mut a = Self::pull(&mut self.ra, &self.common, &mut self.raw.0)?;
-        let mut b = Self::pull(&mut self.rb, &self.common, &mut self.raw.1)?;
-        if let (Some(x), Some(y), Some(_)) = (a.as_mut(), b.as_mut(), &self.common) {
+        let mut a = Self::pull(&mut self.ra, &self.loose, false, &mut self.raw.0)?;
+        let mut b = Self::pull(&mut self.rb, &self.loose, true, &mut self.raw.1)?;
+        if let (Some(x), Some(y), Some(l)) = (a.as_mut(), b.as_mut(), &self.loose) {
             if x.tag == y.tag && x.name == y.name {
-                align(x, y);
+                align(x, y, l);
             }
         }
         Ok((a, b))
@@ -979,7 +1047,47 @@ mod tests {
     }
 
     fn loose(units: &[&str]) -> Match {
-        Match::Loose(units.iter().map(|u| u.to_string()).collect())
+        Match::Loose(Loose::new(units.iter().map(|u| u.to_string()).collect()))
+    }
+
+    #[test]
+    fn loose_renames_and_assumed_size() {
+        let dir = std::env::temp_dir().join(format!("zure_lo4_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (pa, pb) = (dir.join("a"), dir.join("b"));
+        let tol = Tol { abs: 0.0, rel: 1e-10, ulp: 0, f32: false, auto_abs: false };
+        // DGEFA(A(*), IPVT) rewritten as LU_FACTOR(a(:), piv)
+        let mut a = Vec::new();
+        ev(&mut a, 2, b'E', "DGEFA", &[("A", 1, &[1.0]), ("IPVT", 1, &[0.0])]);
+        ev(&mut a, 2, b'X', "DGEFA", &[("A", 1, &[2.0]), ("IPVT", 1, &[3.0])]);
+        std::fs::write(&pa, a).unwrap();
+        let mk = |x: f64, p: f64| {
+            let mut b = Vec::new();
+            ev(&mut b, 2, b'E', "LU_FACTOR", &[("A", 1, &[1.0, 5.0, 6.0]), ("PIV", 1, &[0.0])]);
+            ev(&mut b, 2, b'X', "LU_FACTOR", &[("A", 1, &[x, 7.0, 8.0]), ("PIV", 1, &[p])]);
+            b
+        };
+        let m = |prefix: Option<usize>| {
+            let mut l = Loose::new(["DGEFA".to_string()].into());
+            l.units.insert("LU_FACTOR".into(), "DGEFA".into());
+            l.vars.insert("DGEFA:PIV".into(), "IPVT".into());
+            l.prefix = prefix;
+            Match::Loose(l)
+        };
+        std::fs::write(&pb, mk(2.0, 3.0)).unwrap();
+        // without the option A is not paired; the elements both hold agree
+        for p in [None, Some(1)] {
+            let r = compare_m(&pa, &pb, 0, &HashMap::new(), 0, &tol, &m(p)).unwrap();
+            assert!(r.divergence.is_none() && r.first_diff.is_none(), "{p:?}");
+        }
+        std::fs::write(&pb, mk(2.5, 3.0)).unwrap();
+        assert!(compare_m(&pa, &pb, 0, &HashMap::new(), 0, &tol, &m(None)).unwrap().first_diff.is_none());
+        let h = compare_m(&pa, &pb, 0, &HashMap::new(), 0, &tol, &m(Some(1))).unwrap().first_diff.unwrap();
+        assert_eq!((h.unit.as_str(), h.var.as_str(), h.target), ("DGEFA", "arg A", 2.5));
+        std::fs::write(&pb, mk(2.0, 4.0)).unwrap();
+        let h = compare_m(&pa, &pb, 0, &HashMap::new(), 0, &tol, &m(None)).unwrap().first_diff.unwrap();
+        assert_eq!(h.var, "arg IPVT");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -1038,7 +1146,7 @@ mod tests {
         let mut a = Event { mode: 1, tag: 'X', name: "F".into(), vars: vec![var("N", 2, 4), var("=R%X", 1, 8), var("=R%Y", 1, 8)] };
         // fields declared the other way round, N made INTEGER(8)
         let mut b = Event { mode: 1, tag: 'X', name: "F".into(), vars: vec![var("=RES%Y", 1, 8), var("=RES%X", 1, 8), var("N", 2, 8)] };
-        align(&mut a, &mut b);
+        align(&mut a, &mut b, &Loose::default());
         let l = |e: &Event| e.vars.iter().map(|v| v.label.clone()).collect::<Vec<_>>();
         assert_eq!(l(&a), vec!["=R%X", "=R%Y"]);
         assert_eq!(b.vars.iter().map(|v| v.esz).collect::<Vec<_>>(), vec![8, 8]);
