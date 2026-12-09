@@ -111,7 +111,18 @@ for values, record A again with --from 3 and B with --from 5, and diff those rec
 
 The same works within one `zure.toml`: give the rewrite its own `sources` in a `[[build]]` (above). `zure run` compares its outputs with the baseline, and `zure locate rewrite` traces both codes and reports the first routine that differs; with different sources the file search, loop search and fix flags are skipped.
 
-Only subroutines and functions found in both are compared; new helpers and removed routines are skipped. Variables are matched by name, type, kind and size: a COMMON variable matches a module variable of the same name, and function results match whatever their names. Variables found in only one of them are ignored. Renamed routines or arguments, variables whose kind changed (`INTEGER(4)` to `INTEGER(8)`), and arrays whose recorded size changed (assumed-size to assumed-shape), are not matched.
+Only subroutines and functions found in both are compared; new helpers and removed routines are skipped. Variables are matched by name, type, kind and size: a COMMON variable matches a module variable of the same name, and function results match whatever their names. Variables found in only one of them are ignored. Variables whose kind changed (`INTEGER(4)` to `INTEGER(8)`) are not matched.
+
+Renamed routines and variables are paired through `[migration]` in the `zure.toml` used for `zure diff` or `zure locate`:
+
+```toml
+[migration]
+units = { DGEFA = "lu_factor" }      # original name = new name
+vars = { "DGEFA:IPVT" = "piv", N = "n_rows" }   # in one routine, or in all
+assumed_size = true                  # V(*) rewritten as v(:): compare the elements both record
+```
+
+An assumed-size array records only its first `locate.assumed_size` elements, so with `assumed_size = true` it is compared with the whole array on those elements, in the full-value pass only (digests cover different elements). Arrays whose size changed otherwise are not matched.
 
 ## Configuration
 

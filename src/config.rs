@@ -19,8 +19,46 @@ pub struct Config {
     pub noise: Noise,
     #[serde(default)]
     pub locate: Locate,
+    #[serde(default)]
+    pub migration: Migration,
     #[serde(skip)]
     pub root: PathBuf,
+}
+
+/// Pairing a code with its rewrite (`diff --loose`, builds with their own sources).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Migration {
+    /// renamed subroutines and functions: original name -> new name
+    pub units: BTreeMap<String, String>,
+    /// renamed variables: `UNIT:NAME` or `NAME` (original) -> new name
+    pub vars: BTreeMap<String, String>,
+    /// compare an assumed-size array with the whole array on the elements both record
+    pub assumed_size: bool,
+}
+
+impl Migration {
+    /// Loose pairing: renames from the new names to the original ones, upper case like the trace.
+    pub fn loose(&self, common: std::collections::HashSet<String>, assumed: usize) -> crate::trace::Loose {
+        let up = |s: &str| s.trim().to_ascii_uppercase();
+        let units = self.units.iter().map(|(a, b)| (up(b), up(a))).collect();
+        // B's key keeps the unit by its original name, as events are renamed first
+        let vars = self
+            .vars
+            .iter()
+            .map(|(a, b)| match a.split_once(':') {
+                Some((u, v)) => (format!("{}:{}", up(u), up(b)), up(v)),
+                None => (up(b), up(a)),
+            })
+            .collect();
+        let prefix = (self.assumed_size && assumed > 0).then_some(assumed);
+        crate::trace::Loose { common, units, vars, prefix }
+    }
+
+    /// New name of original unit `u`.
+    pub fn new_unit(&self, u: &str) -> Option<String> {
+        self.units.iter().find(|(a, _)| a.eq_ignore_ascii_case(u)).map(|(_, b)| b.trim().to_ascii_uppercase())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -258,6 +296,17 @@ impl Config {
             let l = self.label(i);
             if !seen.insert(l.clone()) {
                 bail!("duplicate build label: {l}");
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        for (a, b) in &self.migration.units {
+            if a.trim().is_empty() || b.trim().is_empty() || !seen.insert(b.trim().to_ascii_uppercase()) {
+                bail!("migration.units: {a} = {b}: names must be non-empty and the new names distinct");
+            }
+        }
+        for (a, b) in &self.migration.vars {
+            if a.split(':').any(|x| x.trim().is_empty()) || a.matches(':').count() > 1 || b.trim().is_empty() {
+                bail!("migration.vars: {a} = {b}: expected \"UNIT:NAME\" or \"NAME\" = \"new name\"");
             }
         }
         for n in &self.noise.builds {
