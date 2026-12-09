@@ -1065,7 +1065,7 @@ pub fn compare_m(
     }
     commit(&mut res, pend.into_iter());
     res.truncated = done.map_or(p.limited(), |d| d.1);
-    res.growth = growth.finish(48);
+    res.growth = growth.finish(32);
     Ok(res)
 }
 
@@ -1222,8 +1222,8 @@ mod tests {
         for r in 3..=5000u64 {
             g.add(r, r as f64);
         }
-        let x = g.finish(48).unwrap();
-        assert_eq!((x.from, x.to, x.rel.len()), (3, 5000, 48));
+        let x = g.finish(32).unwrap();
+        assert_eq!((x.from, x.to, x.rel.len()), (3, 5000, 32));
         assert_eq!(*x.rel.last().unwrap(), 5000.0);
         assert!(x.rel.windows(2).all(|w| w[0] <= w[1]));
         assert!(GrowthAcc::default().finish(48).is_none());
