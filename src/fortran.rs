@@ -1979,6 +1979,69 @@ fn assigned(u: &Unit, stmts: &[Stmt], a: usize, b: usize) -> Vec<String> {
     v
 }
 
+/// Dummies whose first mention is a plain assignment of the whole variable, before any
+/// construct or jump: the entry value is never read (F77 stand-in for INTENT(OUT)).
+fn set_before_use(args: &[String], stmts: &[Stmt], from: usize, to: usize) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let mut left: Vec<&String> = args.iter().filter(|a| *a != "*").collect();
+    for st in &stmts[from.min(stmts.len())..to.min(stmts.len())] {
+        if left.is_empty() {
+            break;
+        }
+        let ns = st.ns.as_str();
+        let id = ident(ns);
+        let rhs = ns[id.len()..]
+            .strip_prefix('=')
+            .filter(|r| !id.is_empty() && !r.starts_with(['=', '>']) && split_top(r, b',').len() == 1);
+        if let Some(r) = rhs {
+            if let Some(k) = left.iter().position(|a| a.as_str() == id) {
+                if !mentions(r, id) {
+                    out.insert(id.to_string());
+                }
+                left.remove(k);
+            }
+            left.retain(|a| !mentions(r, a));
+            continue;
+        }
+        let after_if = ns.strip_prefix("IF(").map(|_| &ns[(match_paren(ns, 2) + 1).min(ns.len())..]);
+        let jumps = ["GOTO", "RETURN", "EXIT", "CYCLE", "ERR=", "END=", "EOR=", "ENTRY"].iter().any(|k| ns.contains(k))
+            || ns.ends_with("THEN")
+            || ["DO", "SELECT", "BLOCK", "ASSOCIATE", "WHERE(", "FORALL(", "CRITICAL", "CHANGETEAM"].iter().any(|k| ns.starts_with(k))
+            || after_if.is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()))
+            || (ns.starts_with("CALL") && ns.contains('*'));
+        if jumps {
+            break;
+        }
+        left.retain(|a| !mentions(ns, a));
+    }
+    out
+}
+
+/// `name` appears as a token of a normalized statement (outside strings, not a number part).
+fn mentions(ns: &str, name: &str) -> bool {
+    let b = ns.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'\'' || c == b'"' {
+            i += 1;
+            while i < b.len() && b[i] != c {
+                i += 1;
+            }
+            i += 1;
+        } else if c.is_ascii_alphanumeric() || c == b'_' {
+            let j = i + b[i..].iter().take_while(|x| x.is_ascii_alphanumeric() || **x == b'_' || **x == b'$').count();
+            if c.is_ascii_alphabetic() && &ns[i..j] == name {
+                return true;
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
 pub struct Instrumented {
     pub text: String,
     pub units: Vec<UnitInfo>,
@@ -2044,9 +2107,11 @@ pub fn instrument(
             p = q.parent;
         }
         let ex = Ex { types: &types, assumed: opts.assumed_size, scope };
-        let (ev, xv) = traced(u, &u.args, &res, &all, globals, &ex, &unit_names);
+        let (mut ev, xv) = traced(u, &u.args, &res, &all, globals, &ex, &unit_names);
         let exit_at = u.contains.unwrap_or(end);
         let entry_at = u.first_exec.unwrap_or(exit_at);
+        let outs = set_before_use(&u.args, stmts, entry_at, exit_at);
+        ev.retain(|t| !outs.contains(&t.root));
         let multi = !u.entries.is_empty();
         let entry_tv: Vec<(Vec<TVar>, Vec<TVar>)> =
             u.entries.iter().map(|(_, ename, eargs)| traced(u, eargs, ename, &all, globals, &ex, &unit_names)).collect();
@@ -2649,6 +2714,27 @@ end module
         let sf = t.find("G(Y) = Y").unwrap();
         assert!(t.find("'CALC','E'").unwrap() > sf);
         assert_eq!(u[0].dims.get("/STATE/U"), Some(&vec![(1, 4)]));
+    }
+
+    #[test]
+    fn set_before_use_args() {
+        let src = "      SUBROUTINE ADAPT(IFM, NO, A, B, C, D)
+      LOGICAL IFM
+      INTEGER NO
+      DOUBLE PRECISION A(4), B, C, D
+      IFM = .FALSE.
+      NO = 0
+      B = B + 1.0D0
+      A(1) = 0.0D0
+      IF (NO .GT. 0) C = 1.0D0
+      D = 2.0D0
+      END
+";
+        let (t, _) = run(src, Form::Fixed(72));
+        let e = t.find("ZZRTB('ADAPT','E')").unwrap();
+        let blk = &t[e..t[e..].find("ZZRTB('ADAPT','X')").unwrap() + e];
+        assert!(!blk.contains("'IFM',") && !blk.contains("'NO',") && !blk.contains("'D',"), "{blk}");
+        assert!(blk.contains("'A',") && blk.contains("'B',") && blk.contains("'C',"), "{blk}");
     }
 
     #[test]

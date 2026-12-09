@@ -419,6 +419,8 @@ pub fn loop_delta(
             return Ok(Err("probe values not recorded in full".into()));
         }
         let mut hit: Option<(usize, usize, usize, Vec<f64>, Vec<f64>)> = None;
+        // any difference at all, changed or not
+        let mut any = false;
         for (vi, (x, y)) in a.vars.iter().zip(&b.vars).enumerate() {
             let (Some(va), Some(vb)) = (values(x), values(y)) else { continue };
             if va.len() != vb.len() {
@@ -435,6 +437,7 @@ pub fn loop_delta(
                 } else {
                     e.ulp > ulp_tol
                 };
+                any |= bad;
                 let changed = p.is_some_and(|p| p.0[i].to_bits() != va[i].to_bits() || p.1[i].to_bits() != vb[i].to_bits());
                 if bad && changed {
                     nd += 1;
@@ -477,9 +480,19 @@ pub fn loop_delta(
             }));
         }
         if a.tag == 'X' {
-            return Ok(Err("no difference at the loop checkpoints".into()));
+            return Ok(Err(if any {
+                "differences at the exit were already there on entry".into()
+            } else {
+                format!("no difference in the probe build: the probes may change how {unit} is optimized")
+            }));
         }
     }
+}
+
+/// Differing variables of one record: (label, first difference, first significant one).
+struct Held {
+    open: Option<usize>,
+    vars: Vec<(String, Option<Hit>, Option<Hit>)>,
 }
 
 /// Pass 2: compare full values (records written in full mode).
@@ -496,18 +509,19 @@ pub fn compare(
     let mut res = TraceResult::default();
     let mut calls: HashMap<String, u64> = HashMap::new();
     let mut stack: Vec<(String, u64)> = Vec::new();
-    let mut pend: Vec<(usize, Option<Hit>, Option<Hit>)> = Vec::new();
-    // earliest held-back hits win; true once a significant difference is fixed
-    fn commit(res: &mut TraceResult, pend: &mut Vec<(usize, Option<Hit>, Option<Hit>)>) -> bool {
-        for (_, f, s) in pend.drain(..) {
-            if res.first_diff.is_none() {
-                res.first_diff = f;
-            }
-            if res.first_significant.is_none() {
-                res.first_significant = s;
+    // differing records in order; an entry stays open (Some(depth)) until its exit
+    let mut pend: Vec<Held> = Vec::new();
+    fn commit(res: &mut TraceResult, pend: &mut Vec<Held>) {
+        for h in pend.drain(..) {
+            for (_, f, s) in h.vars {
+                if res.first_diff.is_none() {
+                    res.first_diff = f;
+                }
+                if res.first_significant.is_none() {
+                    res.first_significant = s;
+                }
             }
         }
-        res.first_significant.is_some()
     }
     loop {
         let (a, b) = match (ra.next()?, rb.next()?) {
@@ -533,8 +547,8 @@ pub fn compare(
             stack.last().map(|s| s.1).unwrap_or(0)
         };
         if a.mode == 2 && b.mode == 2 {
-            let mut fd: Option<(usize, usize, usize)> = None;
-            let mut sig: Option<(usize, usize, usize)> = None;
+            // per variable: (index, number differing) beyond ulp_tol / beyond tolerance
+            let mut cand: Vec<(usize, Option<(usize, usize)>, Option<(usize, usize)>)> = Vec::new();
             let mut dec: Vec<(Vec<f64>, Vec<f64>)> = Vec::new();
             for (vi, (x, y)) in a.vars.iter().zip(&b.vars).enumerate() {
                 let (va, vb) = match (values(x), values(y)) {
@@ -542,8 +556,8 @@ pub fn compare(
                     _ => {
                         // unknown precision: bitwise
                         let eq = matches!((&x.data, &y.data), (Data::Full { bytes: p, .. }, Data::Full { bytes: q, .. }) if p == q);
-                        if !eq && fd.is_none() {
-                            fd = Some((vi, usize::MAX, 1));
+                        if !eq {
+                            cand.push((vi, Some((usize::MAX, 1)), None));
                         }
                         dec.push((vec![], vec![]));
                         continue;
@@ -571,15 +585,8 @@ pub fn compare(
                         worst = Some((i, e.rel));
                     }
                 }
-                if fd.is_none() {
-                    if let Some(i) = first {
-                        fd = Some((vi, i, nd));
-                    }
-                }
-                if sig.is_none() {
-                    if let Some((i, _)) = worst {
-                        sig = Some((vi, i, nd));
-                    }
+                if first.is_some() || worst.is_some() {
+                    cand.push((vi, first.map(|i| (i, nd)), worst.map(|w| (w.0, nd))));
                 }
                 dec.push((va, vb));
             }
@@ -631,21 +638,43 @@ pub fn compare(
                     stack: st,
                 }
             };
-            let fh = fd.map(|f| mk(f, &stack));
-            let sh = sig.map(|s| mk(s, &stack));
-            let dirty = fh.is_some() || sh.is_some();
-            if a.tag == 'E' && dirty {
-                // held back until the matching exit (see digest_scan)
-                pend.push((stack.len(), fh, sh));
-            } else if a.tag == 'X' && !dirty {
-                if pend.last().is_some_and(|p| p.0 + 1 == stack.len()) {
-                    pend.pop();
+            if a.tag == 'X' {
+                // entry differences of a variable that agrees at the exit were never used
+                // (output-only argument, uninitialized work space): drop them
+                let d = stack.len().saturating_sub(1);
+                if let Some(k) = pend.iter().rposition(|h| h.open == Some(d)) {
+                    let h = &mut pend[k];
+                    h.open = None;
+                    for v in &mut h.vars {
+                        if let Some(c) = a.vars.iter().position(|x| x.label == v.0) {
+                            let ex = cand.iter().find(|q| q.0 == c);
+                            if ex.map_or(true, |q| q.1.is_none()) {
+                                v.1 = None;
+                            }
+                            if ex.map_or(true, |q| q.2.is_none()) {
+                                v.2 = None;
+                            }
+                        }
+                    }
+                    h.vars.retain(|v| v.1.is_some() || v.2.is_some());
+                    if h.vars.is_empty() {
+                        pend.remove(k);
+                    }
                 }
-            } else if dirty {
-                pend.push((stack.len(), fh, sh));
-                if commit(&mut res, &mut pend) {
-                    break;
-                }
+            }
+            if !cand.is_empty() {
+                let vars = cand
+                    .iter()
+                    .map(|&(vi, f, s)| (a.vars[vi].label.clone(), f.map(|(i, n)| mk((vi, i, n), &stack)), s.map(|(i, n)| mk((vi, i, n), &stack))))
+                    .collect();
+                // entries are held until the matching exit (see digest_scan)
+                pend.push(Held { open: (a.tag == 'E').then_some(stack.len()), vars });
+            }
+            // a significant difference stands once no entry before it is open
+            let sig = pend.iter().any(|h| h.vars.iter().any(|v| v.2.is_some()));
+            if sig && pend.iter().all(|h| h.open.is_none()) {
+                commit(&mut res, &mut pend);
+                break;
             }
         }
         if a.tag == 'E' {
@@ -654,9 +683,7 @@ pub fn compare(
             stack.pop();
         }
     }
-    if res.first_significant.is_none() {
-        commit(&mut res, &mut pend);
-    }
+    commit(&mut res, &mut pend);
     res.truncated = ra.limited || rb.limited;
     Ok(res)
 }
@@ -753,6 +780,31 @@ mod tests {
     }
 
     #[test]
+    fn unused_entry_per_variable() {
+        let dir = std::env::temp_dir().join(format!("zure_tr5_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // VOL is garbage on entry and agrees on exit; M differs on exit
+        let mk = |p: &str, vol: f64, m: f64| {
+            let mut b = Vec::new();
+            ev(&mut b, 2, b'E', "KERN", &[("VOL", 1, &[vol]), ("M", 1, &[1.0])]);
+            ev(&mut b, 2, b'X', "KERN", &[("VOL", 1, &[4.0]), ("M", 1, &[m])]);
+            std::fs::write(dir.join(p), b).unwrap();
+        };
+        let tol = Tol { abs: 0.0, rel: 1e-10, ulp: 0, f32: false, auto_abs: false };
+        let (pa, pb) = (dir.join("a"), dir.join("b"));
+        mk("a", -1.26e293, 2.0);
+        mk("b", 0.0, f64::from_bits(2.0f64.to_bits() + 1));
+        let r = compare(&pa, &pb, 0, &HashMap::new(), 0, &tol).unwrap();
+        assert!(r.first_significant.is_none());
+        let h = r.first_diff.unwrap();
+        assert_eq!((h.at.as_str(), h.var.as_str()), ("exit", "arg M"));
+        mk("b", 0.0, 2.5);
+        let h = compare(&pa, &pb, 0, &HashMap::new(), 0, &tol).unwrap().first_significant.unwrap();
+        assert_eq!((h.at.as_str(), h.var.as_str()), ("exit", "arg M"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn loop_probe_events() {
         let dir = std::env::temp_dir().join(format!("zure_probe_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -810,7 +862,7 @@ mod tests {
         mk("a", 7.0, 2.0);
         mk("b", -3.0, 2.0);
         let r = loop_delta(&pa, &pb, 0, "U", 1, &HashMap::new(), 0, &tol, false).unwrap();
-        assert!(r.is_err(), "{r:?}");
+        assert!(r.as_ref().is_err_and(|e| e.contains("probe build")), "{r:?}");
     }
 
 }
